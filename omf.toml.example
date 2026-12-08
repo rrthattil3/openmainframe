@@ -1,0 +1,87 @@
+[application]
+name = "example_application"
+source_root = "./app"
+source_discovery = "recursive"
+exclude_directories = [".git", ".omf", "build", "dist", "vendor-cache"]
+source_format = "auto"
+cobol_dialect = "auto"
+
+[compiler]
+engine = "gnucobol"
+version = "3.2"
+compile_flags = []
+
+[database]
+backend = "sqlite"                 # sqlite | postgresql | mysql | odbc
+sqlite_path = ".omf/data/application.sqlite"
+url_env = "OMF_DATABASE_URL"       # used by server/ODBC providers as appropriate
+create_on_build = true
+busy_timeout_ms = 5000
+wal_mode = true
+
+[database.providers.postgresql]
+url_env = "OMF_DATABASE_URL"
+
+[database.providers.mysql]
+url_env = "OMF_DATABASE_URL"
+
+[database.providers.odbc]
+dsn_env = "OMF_ODBC_DSN"
+username_env = "OMF_DB_USER"
+password_env = "OMF_DB_PASSWORD"
+driver_config = "auto"            # standard OS ODBC config or explicit path
+
+[toolchains.gixsql]
+version = "pinned-tested-version"
+root = "${OMF_HOME}/toolchains/gixsql"
+preprocessor = "auto"
+runtime_library = "auto"
+driver_library = "auto"
+
+[services.vsam]
+backend = "auto"                   # gnucobol-native | xfd-sql | extfh
+schema_dir = ".omf/schema"
+
+[services.db2]
+backend = "gixsql"
+sql_dialect = "db2"
+
+[services.ims]
+backend = "database_hierarchical"
+
+[services.mq]
+backend = "database_queue"
+
+[services.cics]
+mode = "auto"
+host = "127.0.0.1"
+port = 0
+terminal = "textual"
+
+[services.security]
+backend = "omf_local_rbac"
+seed_sample_users = false
+
+[paths]
+generated = ".omf/generated"
+build = ".omf/build"
+data = ".omf/data"
+schema = ".omf/schema"
+spool = ".omf/spool"
+logs = ".omf/logs"
+
+[ai]
+enabled = false                   # optional; deterministic builds do not require AI
+provider = "openai-compatible"    # grok | openai | anthropic | openai-compatible | local | cli-agent
+model = ""
+endpoint_env = "OMF_AI_ENDPOINT"
+api_key_env = "OMF_AI_API_KEY"
+repair_on_build_error = false     # v3.0.1: no-op/gated-off unless implemented
+max_repair_attempts = 2
+require_approval = true
+allow_business_logic_changes = false
+
+[ai.cli_agent]
+adapter = ""                    # installed, built-in allow-listed adapter ID
+executable = ""                 # optional explicit executable path
+
