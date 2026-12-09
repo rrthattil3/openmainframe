@@ -3,18 +3,19 @@ Name: omf
 Version: 3.0.0
 Summary: OpenMainframe Runtime (OMF) - Platform-Agnostic COBOL Compatibility and Execution Platform
 Author: OpenMainframe Contributors
-License: Apache-2.0
+License: GPL-3.0-only
 Classifier: Programming Language :: Python :: 3
 Classifier: Programming Language :: Python :: 3.9
 Classifier: Programming Language :: Python :: 3.10
 Classifier: Programming Language :: Python :: 3.11
 Classifier: Programming Language :: Python :: 3.12
-Classifier: License :: OSI Approved :: Apache Software License
+Classifier: License :: OSI Approved :: GNU General Public License v3 (GPLv3)
 Classifier: Operating System :: OS Independent
 Classifier: Topic :: Software Development :: Compilers
 Classifier: Topic :: Software Development :: Interpreters
 Requires-Python: >=3.9
 Description-Content-Type: text/markdown
+License-File: LICENSE
 Requires-Dist: click>=8.0.0
 Requires-Dist: tomli>=2.0.0; python_version < "3.11"
 Requires-Dist: tomli_w>=1.0.0
@@ -23,6 +24,7 @@ Requires-Dist: textual>=0.40.0
 Provides-Extra: dev
 Requires-Dist: pytest>=7.0.0; extra == "dev"
 Requires-Dist: pytest-cov>=4.0.0; extra == "dev"
+Dynamic: license-file
 
 # OpenMainframe Runtime (OMF)
 
@@ -317,5 +319,5 @@ Test categories:
 
 ## 8. License
 
-Apache License 2.0. See LICENSE for details.
+GNU General Public License v3.0. See [LICENSE](LICENSE) for details.
 

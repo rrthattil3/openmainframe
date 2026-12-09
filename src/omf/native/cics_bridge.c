@@ -375,16 +375,16 @@ void OMFSQL(char *op, char *stmt, unsigned char *sqlca, char *hosts) {
         /* SQLCA is typically 136 bytes in our copybook; send fixed 136 */
         hex_encode(sqlca, 136, hex_sqlca);
     }
-    char hex_hosts[768] = {0};
+    char hex_hosts[2304] = {0};
     if (hosts) {
-        hex_encode((const unsigned char *)hosts, 256, hex_hosts);
+        hex_encode((const unsigned char *)hosts, 1024, hex_hosts);
     }
 
     char header[128];
     snprintf(header, sizeof(header), "OMFSQL|%s|", clean_op);
     send(sock, header, strlen(header), 0);
     if (hex_stmt) send(sock, hex_stmt, strlen(hex_stmt), 0);
-    send(sock, "|0|256|", 7, 0);
+    send(sock, "|0|1024|", 8, 0);
     send(sock, hex_hosts, strlen(hex_hosts), 0);
     send(sock, "|", 1, 0);
     send(sock, hex_sqlca, strlen(hex_sqlca), 0);
@@ -416,7 +416,7 @@ void OMFSQL(char *op, char *stmt, unsigned char *sqlca, char *hosts) {
         }
         token = strtok(NULL, "|"); /* hex hosts written back for INTO/FETCH */
         if (token && hosts && token[0]) {
-            hex_decode(token, (unsigned char *)hosts, 256);
+            hex_decode(token, (unsigned char *)hosts, 1024);
         }
     }
 }

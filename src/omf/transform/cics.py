@@ -77,18 +77,22 @@ class CicsTranslator:
         transformed = source_code
 
         # 1. Inject DFHEIBLK into LINKAGE SECTION
+        has_dfheiblk = bool(re.search(r"\bCOPY\s+DFHEIBLK\s*\.", transformed, re.IGNORECASE))
         commarea_def = "" if "DFHCOMMAREA" in transformed.upper() else "       01  DFHCOMMAREA PIC X(1).\n"
         link_match = re.search(r"(\bLINKAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
         if link_match:
-            nl_idx = transformed.find("\n", link_match.end())
-            idx = nl_idx + 1 if nl_idx != -1 else link_match.end()
-            transformed = transformed[:idx] + "       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
+            if not has_dfheiblk:
+                nl_idx = transformed.find("\n", link_match.end())
+                idx = nl_idx + 1 if nl_idx != -1 else link_match.end()
+                transformed = transformed[:idx] + "       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
         else:
             # If no linkage section, create one before PROCEDURE DIVISION
-            proc_match = re.search(r"(\bPROCEDURE\s+DIVISION\b)", transformed, re.IGNORECASE)
-            if proc_match:
-                idx = proc_match.start()
-                transformed = transformed[:idx] + "       LINKAGE SECTION.\n       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
+            if not has_dfheiblk:
+                proc_match = re.search(r"(\bPROCEDURE\s+DIVISION\b)", transformed, re.IGNORECASE)
+                if proc_match:
+                    line_start = transformed.rfind("\n", 0, proc_match.start()) + 1
+                    idx = line_start
+                    transformed = transformed[:idx] + "       LINKAGE SECTION.\n       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
 
         # 2. Ensure PROCEDURE DIVISION has USING DFHEIBLK DFHCOMMAREA
         proc_div_m = re.search(r"\bPROCEDURE\s+DIVISION([^\.]*)\.", transformed, re.IGNORECASE)
@@ -113,7 +117,7 @@ class CicsTranslator:
 
         # 3. Inject interface block in WORKING-STORAGE SECTION
         ws_match = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
-        if ws_match:
+        if ws_match and "OMF-CICS-CMD" not in transformed.upper():
             nl_idx = transformed.find("\n", ws_match.end())
             idx = nl_idx + 1 if nl_idx != -1 else ws_match.end()
             transformed = transformed[:idx] + cls.INTERFACE_BLOCK + "\n" + transformed[idx:]
@@ -307,7 +311,7 @@ class CicsTranslator:
             dot = "." if ends_with_dot else ""
             translated = cls._translate_command(stmt)
             verb = (stmt.split() or ["EXEC CICS"])[0].upper()
-            if verb in ("HANDLE", "IGNORE"):
+            if verb in ("HANDLE", "IGNORE", "PUSH", "POP", "DUMP"):
                 reports.append({
                     "status": "not-run",
                     "statement": " ".join(stmt.split())[:240],
@@ -404,8 +408,36 @@ class CicsTranslator:
         verb = tokens[0].upper()
         norm_stmt = " ".join(tokens).upper()
 
-        if verb in ("HANDLE", "IGNORE"):
+        if verb in ("HANDLE", "IGNORE", "PUSH", "POP", "DUMP"):
             return cls._not_run_diagnostic(stmt, verb)
+
+        # SEND CONTROL (cursor/erase control) - no-op
+        if verb == "SEND" and "CONTROL" in norm_stmt and "MAP" not in norm_stmt and "TEXT" not in norm_stmt:
+            return cls._not_run_diagnostic(stmt, "SEND CONTROL")
+
+        # SEND FROM (basic terminal send, no MAP/TEXT keyword)
+        if verb == "SEND" and "MAP" not in norm_stmt and "TEXT" not in norm_stmt and "FROM" in norm_stmt:
+            raw_from = cls._extract_paren_arg(stmt, "FROM")
+            raw_len = cls._extract_paren_arg(stmt, "LENGTH")
+            buf = raw_from.strip().upper() if raw_from else "OMF-CICS-DUMMY-BUF"
+            if raw_len:
+                len_move = f"MOVE {raw_len.strip().upper()} TO OMF-CICS-LEN"
+            else:
+                len_move = f"MOVE LENGTH OF {buf} TO OMF-CICS-LEN"
+            return f"""           MOVE "SEND_TEXT" TO OMF-CICS-CMD
+           MOVE SPACES TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           {len_move}
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {buf}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
 
         # SEND TEXT
         if "SEND" in norm_stmt and "TEXT" in norm_stmt:
@@ -686,12 +718,14 @@ class CicsTranslator:
             raw_tx = cls._extract_paren_arg(stmt, "TRANSID")
             raw_comm = cls._extract_paren_arg(stmt, "COMMAREA")
             tx_arg = cls._arg_value(raw_tx) if raw_tx else 'SPACES'
-            comm = raw_comm.strip().upper() if raw_comm else "OMF-CICS-DUMMY-BUF"
+            has_comm = bool(raw_comm and raw_comm.strip())
+            comm = raw_comm.strip().upper() if has_comm else "OMF-CICS-DUMMY-BUF"
+            len_line = f"           MOVE LENGTH OF {comm} TO OMF-CICS-LEN" if has_comm else "           MOVE 0 TO OMF-CICS-LEN"
 
             return f"""           MOVE "RETURN" TO OMF-CICS-CMD
            MOVE {tx_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
-           MOVE LENGTH OF {comm} TO OMF-CICS-LEN
+{len_line}
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
                BY REFERENCE OMF-CICS-ARG1
@@ -709,11 +743,13 @@ class CicsTranslator:
             raw_pgm = cls._extract_paren_arg(stmt, "PROGRAM")
             raw_comm = cls._extract_paren_arg(stmt, "COMMAREA")
             pgm_arg = cls._arg_value(raw_pgm) if raw_pgm else "SPACES"
-            comm = raw_comm.strip().upper() if raw_comm else "OMF-CICS-DUMMY-BUF"
+            has_comm = bool(raw_comm and raw_comm.strip())
+            comm = raw_comm.strip().upper() if has_comm else "OMF-CICS-DUMMY-BUF"
+            len_line = f"           MOVE LENGTH OF {comm} TO OMF-CICS-LEN" if has_comm else "           MOVE 0 TO OMF-CICS-LEN"
             return f"""           MOVE "LINK" TO OMF-CICS-CMD
            MOVE {pgm_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
-           MOVE LENGTH OF {comm} TO OMF-CICS-LEN
+{len_line}
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
                BY REFERENCE OMF-CICS-ARG1
@@ -768,12 +804,14 @@ class CicsTranslator:
             raw_pgm = cls._extract_paren_arg(stmt, "PROGRAM")
             raw_comm = cls._extract_paren_arg(stmt, "COMMAREA")
             pgm_arg = cls._arg_value(raw_pgm) if raw_pgm else 'SPACES'
-            comm = raw_comm.strip().upper() if raw_comm else "OMF-CICS-DUMMY-BUF"
+            has_comm = bool(raw_comm and raw_comm.strip())
+            comm = raw_comm.strip().upper() if has_comm else "OMF-CICS-DUMMY-BUF"
+            len_line = f"           MOVE LENGTH OF {comm} TO OMF-CICS-LEN" if has_comm else "           MOVE 0 TO OMF-CICS-LEN"
 
             return f"""           MOVE "XCTL" TO OMF-CICS-CMD
            MOVE {pgm_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
-           MOVE LENGTH OF {comm} TO OMF-CICS-LEN
+{len_line}
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
                BY REFERENCE OMF-CICS-ARG1
@@ -813,6 +851,128 @@ class CicsTranslator:
                BY REFERENCE OMF-CICS-FLAGS
                BY REFERENCE OMF-CICS-RESP
                BY REFERENCE OMF-CICS-RESP2"""
+
+        # INQUIRE TERMINAL - generic: report terminal properties deterministically.
+        if verb == "INQUIRE" and "TERMINAL" in norm_stmt:
+            uctrans = cls._extract_paren_arg(stmt, "UCTRANST")
+            lines = [
+                '           MOVE "INQUIRE_TERMINAL" TO OMF-CICS-CMD',
+                "           MOVE 0 TO OMF-CICS-RESP",
+                "           MOVE 0 TO OMF-CICS-RESP2",
+            ]
+            # Default to NOUCTRAN (354) when UCTRANST is requested.
+            if uctrans:
+                lines.append(f"           MOVE 354 TO {uctrans.strip().upper()}")
+            return "\n".join(lines)
+
+        # SET TERMINAL - generic: accept UCTRANST/terminal control as a no-op.
+        if verb == "SET" and "TERMINAL" in norm_stmt:
+            return """           MOVE "SET_TERMINAL" TO OMF-CICS-CMD
+           MOVE 0 TO OMF-CICS-RESP
+           MOVE 0 TO OMF-CICS-RESP2"""
+
+        # BIF DEEDIT - generic numeric de-edit: strip non-digit chars in place.
+        if verb == "BIF" and "DEEDIT" in norm_stmt:
+            raw_field = cls._extract_paren_arg(stmt, "FIELD")
+            raw_len = cls._extract_paren_arg(stmt, "LENGTH")
+            buf = raw_field.strip().upper() if raw_field else "OMF-CICS-DUMMY-BUF"
+            if raw_len:
+                len_move = f"MOVE {raw_len.strip().upper()} TO OMF-CICS-LEN"
+            else:
+                len_move = f"MOVE LENGTH OF {buf} TO OMF-CICS-LEN"
+            return f"""           MOVE "BIF_DEEDIT" TO OMF-CICS-CMD
+           MOVE SPACES TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           {len_move}
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {buf}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # ENQ / DEQ - generic named resource serialization.
+        if verb in ("ENQ", "DEQ") and "RESOURCE" in norm_stmt:
+            raw_res = cls._extract_paren_arg(stmt, "RESOURCE")
+            raw_len = cls._extract_paren_arg(stmt, "LENGTH")
+            res = raw_res.strip().upper() if raw_res else "OMF-CICS-DUMMY-BUF"
+            if raw_len:
+                len_move = f"MOVE {raw_len.strip().upper()} TO OMF-CICS-LEN"
+            else:
+                len_move = f"MOVE LENGTH OF {res} TO OMF-CICS-LEN"
+            cmd = "ENQ_RESOURCE" if verb == "ENQ" else "DEQ_RESOURCE"
+            return f"""           MOVE "{cmd}" TO OMF-CICS-CMD
+           MOVE SPACES TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           {len_move}
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {res}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # RUN TRANSID (child task / channel) - generic dispatch.
+        if verb == "RUN" and "TRANSID" in norm_stmt:
+            raw_tran = cls._extract_paren_arg(stmt, "TRANSID")
+            raw_chan = cls._extract_paren_arg(stmt, "CHANNEL")
+            raw_child = cls._extract_paren_arg(stmt, "CHILD")
+            tran = cls._arg_value(raw_tran) if raw_tran else '"    "'
+            chan = cls._arg_value(raw_chan) if raw_chan else '" "'
+            child = raw_child.strip().upper() if raw_child else "OMF-CICS-DUMMY-BUF"
+            return f"""           MOVE "RUN_TRANSID" TO OMF-CICS-CMD
+           MOVE {tran} TO OMF-CICS-ARG1
+           MOVE {chan} TO OMF-CICS-ARG2
+           MOVE LENGTH OF {child} TO OMF-CICS-LEN
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {child}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # FETCH ANY / FETCH CHILD - generic channel child completion fetch.
+        if verb == "FETCH" and ("CHILD" in norm_stmt or "ANY" in norm_stmt):
+            raw_chan = cls._extract_paren_arg(stmt, "CHANNEL")
+            raw_child = cls._extract_paren_arg(stmt, "CHILD")
+            raw_comp = cls._extract_paren_arg(stmt, "COMPSTATUS")
+            raw_ab = cls._extract_paren_arg(stmt, "ABCODE")
+            chan = cls._arg_value(raw_chan) if raw_chan else '" "'
+            child = (raw_child or cls._extract_paren_arg(stmt, "ANY") or "").strip().upper() or "OMF-CICS-DUMMY-BUF"
+            lines = [f"""           MOVE "FETCH_CHILD" TO OMF-CICS-CMD
+           MOVE {chan} TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           MOVE LENGTH OF {child} TO OMF-CICS-LEN
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {child}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""]
+            chan_target = (raw_chan or "").strip().upper()
+            if chan_target and not (chan_target.startswith('"') or chan_target.startswith("'")):
+                lines.append(f"           MOVE {chan} TO {chan_target}")
+            if raw_comp:
+                lines.append(f"           MOVE OMF-CICS-RESP2 TO {raw_comp.strip().upper()}")
+            if raw_ab:
+                lines.append(f"           MOVE SPACES TO {raw_ab.strip().upper()}")
+            return "\n".join(lines)
 
         # Unsupported command: compilable, but not a success stub.
         # INVREQ (16) is a non-success RESP so callers do not observe fabricated NORMAL.

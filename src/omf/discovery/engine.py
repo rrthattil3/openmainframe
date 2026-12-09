@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -135,11 +136,17 @@ class DiscoveryEngine:
 
         # 3. Parse BMS mapsets
         for p in all_files:
-            ext = p.suffix.lower()
-            if ext == ".bms":
+            rel = str(p.relative_to(self.source_root))
+            ftype = (air.source_files.get(rel).file_type if air.source_files.get(rel) else self._classify_file(p))
+            if ftype == "bms" or p.suffix.lower() == ".bms":
                 mset = BmsParser.parse_file(str(p))
                 if mset:
                     air.mapsets[mset.name] = mset
+            elif ftype == "copybook" and p.suffix.lower() == ".data":
+                # Symbolic BMS map copybooks (no DFHMSD macros) - synthesize mapset for terminal rendering.
+                mset = BmsParser.parse_symbolic_map_copybook(str(p))
+                if mset:
+                    air.mapsets.setdefault(mset.name, mset)
 
         # 4. Parse JCL jobs and procedures
         for p in all_files:
@@ -180,8 +187,10 @@ class DiscoveryEngine:
 
         # 8. Inventory Copybooks
         for p in all_files:
+            rel = str(p.relative_to(self.source_root))
+            ftype = (air.source_files.get(rel).file_type if air.source_files.get(rel) else self._classify_file(p))
             ext = p.suffix.lower()
-            if ext in (".cpy", ".dcl"):
+            if ftype in ("copybook", "dclgen") or ext in (".cpy", ".dcl"):
                 cname = p.stem.upper()
                 air.copybooks[cname] = Copybook(name=cname, source_file=str(p))
 
@@ -262,5 +271,40 @@ class DiscoveryEngine:
             return "data"
         if ext == ".ctl":
             return "control_cards"
+        if ext == ".data":
+            sniffed = DiscoveryEngine._sniff_data_file(path)
+            if sniffed:
+                return sniffed
         return "other"
+
+    @staticmethod
+    def _sniff_data_file(path: Path) -> Optional[str]:
+        """Classify ambiguous .data files by content (generic, deterministic).
+
+        Some exports store BMS symbolic-map copybooks as *.data (copybook text) or
+        BMS macro sources as *.data. Detect those safely without affecting data files.
+        """
+        try:
+            if path.stat().st_size > 2_000_000:
+                return None
+            with open(path, "r", encoding="latin-1", errors="ignore") as fp:
+                sample = fp.read(8192)
+        except Exception:
+            return None
+        upper = sample.upper()
+        if "DFHMSD" in upper or "DFHMDI" in upper or "DFHMDF" in upper:
+            return "bms"
+        # COBOL copybook heuristic: level-number items in area A/B (fixed or free-form).
+        for line in sample.splitlines()[:200]:
+            s = line.rstrip("\n\r")
+            if not s.strip():
+                continue
+            # fixed-form: skip sequence/indicator, look for level number
+            code = s[6:] if len(s) > 7 else s
+            stripped = code.lstrip()
+            if re.match(r"(0[1-9]|[1-4][0-9]|66|77|88)\s+[A-Z0-9#@$-]", stripped, re.IGNORECASE):
+                return "copybook"
+            if stripped.upper().startswith("EXEC SQL") or stripped.upper().startswith("EXEC CICS"):
+                return "copybook"
+        return None
 

@@ -36,3 +36,12 @@
            02  DFHNEUTR   PIC X VALUE X'07'.
            02  DFHWHITE   PIC X VALUE X'07'.
            02  DFHSA      PIC X VALUE X'28'.
+      *    Common symbolic attribute constants (OMF compatibility stubs)
+           02  DFHUNINT   PIC X VALUE X'C1'.
+           02  DFHUNIMD   PIC X VALUE X'C2'.
+           02  DFHUNNUM   PIC X VALUE X'D1'.
+           02  DFHUNNORM  PIC X VALUE X'C0'.
+           02  DFHUNPROT  PIC X VALUE X'40'.
+           02  DFHPROTI   PIC X VALUE X'F1'.
+           02  DFHPROTN   PIC X VALUE X'F0'.
+           02  DFHDFHI    PIC X VALUE X'08'.

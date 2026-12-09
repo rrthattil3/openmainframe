@@ -44,6 +44,10 @@ KNOWN_VERBS = {
         "FORMATTIME",
         "HANDLE",
         "IGNORE",
+        "PUSH",
+        "POP",
+        "DUMP",
+        "EXTRACT",
         "ASSIGN",
         "ABEND",
         "DELAY",
@@ -51,6 +55,11 @@ KNOWN_VERBS = {
         "RETRIEVE",
         "INQUIRE",
         "SET",
+        "BIF",
+        "ENQ",
+        "DEQ",
+        "RUN",
+        "FETCH",
     },
     "SQL": {
         "INCLUDE",
@@ -65,11 +74,13 @@ KNOWN_VERBS = {
         "UPDATE",
         "DELETE",
         "SELECT",
+        "CALL",
+        "LOCK",
     },
-    "DLI": {"SCHD", "TERM", "CHKP", "GU", "GN", "GNP", "ISRT", "REPL", "DLET"},
+    "DLI": {"SCHD", "TERM", "SCHEDULE", "TERMINATE", "CHKP", "GU", "GN", "GNP", "ISRT", "REPL", "DLET"},
 }
 
-KNOWN_MQ = {"MQCONN", "MQOPEN", "MQPUT", "MQPUT1", "MQGET", "MQCLOSE", "MQDISC", "MQCMIT", "MQBACK"}
+KNOWN_MQ = {"MQCONN", "MQOPEN", "MQPUT", "MQPUT1", "MQGET", "MQCLOSE", "MQDISC", "MQCMIT", "MQBACK", "MQINQ", "MQSET"}
 
 EXEC_RE = re.compile(r"EXEC\s+(CICS|SQL|DLI)\s+(.*?)\s+END-EXEC(\.)?", re.IGNORECASE | re.DOTALL)
 MQ_CALL_RE = re.compile(r"CALL\s+['\"]([A-Z0-9]+)['\"]", re.IGNORECASE)
@@ -161,6 +172,8 @@ class PreprocessorEngine:
                     }
                 )
 
+        text = self._normalize_mq_call_descriptors(text)
+
         return PreprocessResult(
             text=text,
             reports=reports,
@@ -168,6 +181,46 @@ class PreprocessorEngine:
             unresolved=unresolved,
             original_hash=original_hash,
             intermediate_hash=content_hash(text),
+        )
+
+    def _normalize_mq_call_descriptors(self, text: str) -> str:
+        """Map IBM MQ CALL argument structure names to program-defined descriptor names.
+
+        Some sources call MQ APIs with standard names (MQOD/MQMD/MQPMO/MQGMO/MQTM)
+        while defining the descriptors as MQS-* data items. Rewrite only when the
+        target MQS-* name is present and the call is an MQ API call.
+        """
+        upper = text.upper()
+        if "CALL" not in upper or "MQ" not in upper:
+            return text
+        mapping = [
+            ("MQOD", "MQS-OBJECT-DESCRIPTOR"),
+            ("MQMD", "MQS-MESSAGE-DESCRIPTOR"),
+            ("MQPMO", "MQS-PUT-MESSAGE-OPTIONS"),
+            ("MQGMO", "MQS-GET-MESSAGE-OPTIONS"),
+            ("MQTM", "MQS-TRIGGER-MESSAGE-STRUCTURE"),
+        ]
+        # Only remap when the MQS-* target exists in this program.
+        active = [(src, dst) for src, dst in mapping if re.search(rf"\b{re.escape(dst)}\b", upper)]
+        if not active:
+            return text
+
+        def repl(match: re.Match[str]) -> str:
+            name = match.group(1).upper()
+            if name not in KNOWN_MQ:
+                return match.group(0)
+            chunk = match.group(0)
+            for src, dst in active:
+                # Replace only standalone structure tokens (not MQOD-VERSION fields).
+                chunk = re.sub(rf"\b{src}\b(?!-)", dst, chunk, flags=re.IGNORECASE)
+            return chunk
+
+        # Match a CALL 'MQxxx' ... up to the terminating period.
+        return re.sub(
+            r"CALL\s+['\"]([A-Z0-9]+)['\"]\s+(.*?)\.",
+            repl,
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
         )
 
     def find_unresolved(self, source: str) -> List[Dict[str, str]]:

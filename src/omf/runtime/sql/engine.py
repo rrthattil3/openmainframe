@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 SLOT = 32
-MAX_SLOTS = 8
+MAX_SLOTS = 32
 META_RE = re.compile(r"^/\*OMFMETA\s+in=(\d+)\s+out=(\d+)\*/\s*", re.IGNORECASE)
 HOST_HEX_RE = re.compile(r"/\*OMFH:([0-9A-Fa-f]*)\*/")
 DECLARE_RE = re.compile(

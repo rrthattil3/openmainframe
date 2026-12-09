@@ -156,8 +156,21 @@ class BuildEngine:
             # 3. Generate symbolic map copybooks from BMS definitions
             for mset in self.air.mapsets.values():
                 try:
-                    sym_cpy = BmsParser.generate_symbolic_copybook(mset)
-                    self._write_copybook_variants(gen_cpy_dir, mset.name, sym_cpy)
+                    # If the mapset came from an actual BMS macro source, generate symbolic copybook.
+                    # If it came from a symbolic copybook (.data copybook), the real copybook was
+                    # already staged in step 2 - do not overwrite it with a synthesized guess.
+                    src = Path(getattr(mset, "source_file", "") or "")
+                    src_text = ""
+                    try:
+                        src_text = src.read_text(encoding="latin-1", errors="ignore").upper() if src.is_file() else ""
+                    except Exception:
+                        src_text = ""
+                    if "DFHMSD" in src_text or "DFHMDI" in src_text or "DFHMDF" in src_text:
+                        sym_cpy = BmsParser.generate_symbolic_copybook(mset)
+                        self._write_copybook_variants(gen_cpy_dir, mset.name, sym_cpy)
+                    else:
+                        # symbolic-copybook-sourced mapset: keep staged real copybook
+                        pass
                 except Exception:
                     continue
 
@@ -190,6 +203,40 @@ class BuildEngine:
                 code = self._apply_generic_compat_fixes(code)
                 pre = preprocessor.preprocess(code, source_path=str(src_path))
                 code = pre.text
+                code = self._restore_empty_copy_inlines(code)
+                # Defensive retry: if upstream inlining mangled the source and left raw EXECs,
+                # re-run translators after restoring missing COPYs.
+                if "EXEC CICS" in code.upper():
+                    from omf.transform.cics import CicsTranslator
+                    code, _cics_reports = CicsTranslator.translate_reported(code)
+                    for item in _cics_reports:
+                        item = dict(item)
+                        item.setdefault("mapping_source", "deterministic")
+                        item.setdefault("rule_id", "cics.deterministic.v3")
+                        item.setdefault("file", str(src_path))
+                        item.setdefault("construct_kind", "CICS")
+                        manifest["transform_reports"].setdefault("cics", []).append(item)
+                if "EXEC SQL" in code.upper():
+                    from omf.transform.sql import SqlTranslator
+                    code, _sql_reports = SqlTranslator.translate(code, source_file=str(src_path))
+                    for item in (_sql_reports or []):
+                        item = dict(item)
+                        item.setdefault("mapping_source", "deterministic")
+                        item.setdefault("rule_id", "sql.deterministic.v3")
+                        item.setdefault("file", str(src_path))
+                        item.setdefault("construct_kind", "SQL")
+                        manifest["transform_reports"].setdefault("sql", []).append(item)
+                if "EXEC DLI" in code.upper():
+                    from omf.transform.dli import DliTranslator
+                    code, _dli_reports = DliTranslator.translate(code)
+                    for item in (_dli_reports or []):
+                        item = dict(item)
+                        item.setdefault("mapping_source", "deterministic")
+                        item.setdefault("rule_id", "dli.deterministic.v3")
+                        item.setdefault("file", str(src_path))
+                        item.setdefault("construct_kind", "DLI")
+                        manifest["transform_reports"].setdefault("dli", []).append(item)
+                code = self._neutralize_untranslated_cics_handle_ignore(code)
                 self._collect_preproc_reports(manifest, pre.reports)
                 if pre.unresolved:
                     manifest["unresolved_constructs"].extend(pre.unresolved)
@@ -475,6 +522,63 @@ class BuildEngine:
         """Leave indexed FD layouts alone. Do not invent key offsets from length or token."""
         return code
 
+    def _restore_empty_copy_inlines(self, code: str) -> str:
+        """Restore COPY statements when an inliner commented them out but emitted no content.
+
+        Some preprocess/build paths emit:
+              *COPY FOO.
+              *END FOO.
+        with no inlined content between the markers. That drops required symbols.
+        Restore the original COPY so GnuCOBOL can resolve it from staged copybooks.
+        """
+        lines = code.splitlines()
+        out: List[str] = []
+        i = 0
+        changed = False
+        while i < len(lines):
+            m = re.match(r"^(\s*)\*COPY\s+([A-Z0-9_$#@.-]+)\.\s*$", lines[i], re.IGNORECASE)
+            if m:
+                name = m.group(2).upper()
+                j = i + 1
+                has_content = False
+                while j < len(lines):
+                    end_m = re.match(r"^(\s*)\*END\s+([A-Z0-9_$#@.-]+)\.\s*$", lines[j], re.IGNORECASE)
+                    if end_m and end_m.group(2).upper() == name:
+                        break
+                    if lines[j].strip():
+                        has_content = True
+                    j += 1
+                if j < len(lines):
+                    # Restore original COPY (keep area-A friendly indentation).
+                    indent = m.group(1)
+                    if len(indent) < 7:
+                        indent = "       "
+                    out.append(f"{indent}COPY {name}.")
+                    i = j + 1
+                    changed = True
+                    continue
+            out.append(lines[i])
+            i += 1
+        return "\n".join(out) if changed else code
+
+    def _neutralize_untranslated_cics_handle_ignore(self, code: str) -> str:
+        """Neutralize leftover EXEC CICS HANDLE/IGNORE CONDITION blocks.
+
+        HANDLE/IGNORE are declarative not-run controls in this runtime. If an
+        upstream inliner mangles the source and leaves them untranslated, replace
+        the block with a no-op so compilation can continue deterministically.
+        """
+        if "EXEC CICS" not in code.upper():
+            return code
+        pat = re.compile(r"EXEC\s+CICS\s+(?:HANDLE|IGNORE)\b.*?END-EXEC\.?", re.IGNORECASE | re.DOTALL)
+
+        def repl(m: re.Match[str]) -> str:
+            raw = m.group(0)
+            dot = "." if raw.rstrip().endswith(".") else ""
+            return f"           CONTINUE{dot}"
+
+        return pat.sub(repl, code)
+
     def _activate_staged_dirs(self, staging_gen: Path, staging_build: Path) -> None:
         # Remove existing and move staged into place
         if self.generated_dir.exists():
@@ -530,6 +634,30 @@ class BuildEngine:
                         shutil.copy2(dsntiac_out, alt)
                 except Exception:
                     pass
+
+        # Generic LE (Language Environment) callable service modules.
+        # Built as dynamically-callable modules so COBOL CALL 'CEEGMT' resolves.
+        le_c = native_dir / "le_services.c"
+        if le_c.exists() and cc:
+            for name in ("CEEGMT", "CEEDATM"):
+                for out_dir in (target_build_dir, self.build_dir):
+                    try:
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                    except Exception:
+                        pass
+                    le_out = out_dir / (f"{name}.dylib" if sysname == "darwin" else f"{name}.so")
+                    le_cmd = [cc, "-shared", "-fPIC", "-O2", str(le_c), "-o", str(le_out)]
+                    try:
+                        subprocess.run(le_cmd, check=True, capture_output=True)
+                    except Exception:
+                        pass
+                    if sysname == "darwin":
+                        alt = out_dir / f"{name}.so"
+                        try:
+                            if not alt.exists():
+                                shutil.copy2(le_out, alt)
+                        except Exception:
+                            pass
 
         return out_lib
 

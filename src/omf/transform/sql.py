@@ -118,6 +118,36 @@ class SqlTranslator:
                 inputs, outputs, exec_text = cls._split_host_roles(norm)
                 return cls._emit_runtime_call(op, norm, dot, inputs=inputs, outputs=outputs, exec_text=exec_text)
 
+            # LOCK TABLE (no-op for local SQL runtime)
+            if re.match(r"^LOCK\b", norm_u):
+                reports.append(
+                    cls._report(
+                        source_file,
+                        line,
+                        norm,
+                        "supported",
+                        "LOCK TABLE accepted as a no-op for the local SQL runtime.",
+                    )
+                )
+                return (
+                    f"           MOVE 0 TO SQLCODE\n"
+                    f"           MOVE '00000' TO SQLSTATE{dot}"
+                )
+
+            # CALL stored procedure
+            if re.match(r"^CALL\b", norm_u):
+                reports.append(
+                    cls._report(
+                        source_file,
+                        line,
+                        norm,
+                        "supported",
+                        "SQL CALL dispatched to OMF SQL runtime.",
+                    )
+                )
+                inputs, outputs, exec_text = cls._split_host_roles(norm)
+                return cls._emit_runtime_call("CALL", norm, dot, inputs=inputs, outputs=outputs, exec_text=exec_text)
+
             # Anything else is unsupported
             reports.append(
                 cls._report(
@@ -151,7 +181,7 @@ class SqlTranslator:
             "           05  OMF-SQL-OP              PIC X(16) VALUE SPACES.\n"
             "           05  OMF-SQL-STMT            PIC X(512) VALUE SPACES.\n"
             "           05  OMF-SQL-CURSOR          PIC X(32) VALUE SPACES.\n"
-            "           05  OMF-SQL-HOSTS           PIC X(256) VALUE SPACES.\n"
+            "           05  OMF-SQL-HOSTS           PIC X(1024) VALUE SPACES.\n"
             "           05  OMF-SQL-RCODE           PIC S9(9) COMP VALUE 0.\n"
         )
         ws = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", source_code, re.IGNORECASE)
@@ -288,7 +318,7 @@ class SqlTranslator:
         op_clean = (op or "").strip().upper() or "SQL"
         inputs = [name.upper() for name in (inputs or [])]
         outputs = [name.upper() for name in (outputs or [])]
-        if len(inputs) + len(outputs) > 8:
+        if len(inputs) + len(outputs) > 32:
             return cls._emit_unsupported(stmt, dot)
         stmt_clean = cls._clean_statement(exec_text or stmt)
         stmt_clean = re.sub(r":[A-Z0-9_\-]+", "?", stmt_clean, flags=re.IGNORECASE)

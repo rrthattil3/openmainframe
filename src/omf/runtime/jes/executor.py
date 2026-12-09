@@ -33,6 +33,8 @@ class JesJobExecutor:
         self.air = air
         self.utility_reg = UtilityRegistry(self.dataset_mgr, base_dir=self.base_dir)
         self._last_ikjeft01_not_run: List[Dict[str, str]] = []
+        self._sql_host = None
+        self._sql_host_port = None
 
     def run_job(self, job: JclJob) -> Dict[str, Any]:
         """Executes a discovered or parsed JclJob."""
@@ -211,7 +213,7 @@ class JesJobExecutor:
             target_file: Optional[Path] = None
 
             if dd.dsn:
-                resolved_dsn = self.dataset_mgr.resolve_dsn(dd.dsn)
+                resolved_dsn = self.dataset_mgr.resolve_dsn(self._resolve_placeholder_dsn(self._substitute_symbols(dd.dsn)))
                 # Check if file exists in dataset manager, export to temp file for COBOL file I/O
                 records = self.dataset_mgr.browse_records(resolved_dsn)
                 target_file = job_tmp_dir / f"{name_upper}.dat"
@@ -222,7 +224,7 @@ class JesJobExecutor:
 
             elif dd.is_instream and dd.instream_data:
                 target_file = job_tmp_dir / f"{name_upper}.in"
-                target_file.write_text(dd.instream_data, encoding="latin-1")
+                target_file.write_text(self._substitute_symbols(dd.instream_data), encoding="latin-1")
                 dd_file_map[name_upper] = target_file
                 cleanups.append(target_file)
 
@@ -255,19 +257,244 @@ class JesJobExecutor:
 
             # If DD had DSN and was created or modified
             if dd.dsn and target_file.stat().st_size > 0:
-                resolved_dsn = self.dataset_mgr.resolve_dsn(dd.dsn)
+                resolved_dsn = self.dataset_mgr.resolve_dsn(self._resolve_placeholder_dsn(self._substitute_symbols(dd.dsn)))
                 # Load records back into DatasetManager
-                with open(target_file, "rb") as fp:
-                    lines = fp.read().splitlines()
-                for line in lines:
-                    if line.strip():
-                        self.dataset_mgr.write_record(resolved_dsn, line)
+                self._copyback_dataset_records(resolved_dsn, target_file, dd.name)
+
+    def _substitute_symbols(self, text: str) -> str:
+        """Generic JCL placeholder/symbol substitution (no app-specific mappings)."""
+        if not text:
+            return text
+        inferred: Dict[str, str] = {}
+        # Infer unresolved @NAME@.SUFFIX placeholders from discovered CICS file DSNs.
+        if self.air is not None and "@" in text:
+            for m in re.finditer(r"@([A-Z0-9_]+)@\.([A-Z0-9_\.@-]+)", text, flags=re.IGNORECASE):
+                name = m.group(1).upper()
+                suffix = m.group(2).upper()
+                if name in inferred:
+                    continue
+                for _k, f in (getattr(self.air, "cics_files", None) or {}).items():
+                    ds = (getattr(f, "dsname", None) or "").strip().upper()
+                    if ds and ds.endswith("." + suffix):
+                        inferred[name] = ds[: -(len(suffix) + 1)]
+                        break
+        def repl_at(m):
+            name = m.group(1)
+            for k in (f"OMF_JCL_{name}", f"OMF_{name}", name):
+                v = os.environ.get(k)
+                if v is not None:
+                    return v
+            if name.upper() in inferred:
+                return inferred[name.upper()]
+            return m.group(0)
+        out = re.sub(r"@([A-Z0-9_]+)@", repl_at, text, flags=re.IGNORECASE)
+        # Also resolve &NAME. / &NAME style when an explicit env override exists.
+        def repl_amp(m):
+            name = m.group(1)
+            for k in (f"OMF_JCL_{name}", f"OMF_{name}", name):
+                v = os.environ.get(k)
+                if v is not None:
+                    return v + (m.group(2) or "")
+            if name.upper() in inferred:
+                return inferred[name.upper()] + (m.group(2) or "")
+            return m.group(0)
+        out = re.sub(r"&([A-Z0-9_]+)(\.?)", repl_amp, out)
+        return out
+
+    def _resolve_placeholder_dsn(self, dsn: str) -> str:
+        """Resolve unresolved @...@ placeholders in DSNs using discovered catalog metadata."""
+        if not dsn or "@" not in dsn:
+            return dsn
+        # Try direct match against discovered CICS file DSNs by suffix/pattern.
+        unresolved = dsn
+        # Pattern like @BANK_PREFIX@.CUSTOMER -> suffix .CUSTOMER
+        m = re.match(r"^@[A-Z0-9_]+@\.(.+)$", unresolved, re.IGNORECASE)
+        suffix = m.group(1).upper() if m else None
+        if suffix and self.air is not None:
+            for _k, f in (getattr(self.air, "cics_files", None) or {}).items():
+                ds = (getattr(f, "dsname", None) or "").strip().upper()
+                if ds and ds.endswith("." + suffix):
+                    return ds
+            for _k, d in (getattr(self.air, "datasets", None) or {}).items():
+                ds = (getattr(d, "name", None) or getattr(d, "dsn", None) or "").strip().upper()
+                if ds and ds.endswith("." + suffix):
+                    return ds
+        # Fallback: replace @NAME@ tokens with env if present, else drop markers to keep DSN usable.
+        def repl(m):
+            name = m.group(1)
+            for k in (f"OMF_JCL_{name}", f"OMF_{name}", name):
+                v = os.environ.get(k)
+                if v is not None:
+                    return v
+            return ""
+        cleaned = re.sub(r"@([A-Z0-9_]+)@", repl, unresolved, flags=re.IGNORECASE).strip(".")
+        return cleaned or unresolved
+
+    def _copyback_dataset_records(self, dsn: str, target_file: Path, dd_name: str) -> None:
+        meta = None
+        try:
+            meta = self.dataset_mgr.get_dataset(dsn)
+        except Exception:
+            meta = None
+        org = (meta or {}).get("organization", "")
+        lrecl = int((meta or {}).get("lrecl") or 0)
+        key_off = int((meta or {}).get("primary_key_offset") or 0)
+        key_len = int((meta or {}).get("primary_key_length") or 0)
+        if str(org).upper() in ("KSDS", "INDEXED", "VSAM") and lrecl > 0:
+            records = self._read_indexed_file_records(target_file, lrecl, key_off, key_len)
+            if records is None:
+                # Fallback: fixed-length chunk read
+                try:
+                    raw = target_file.read_bytes()
+                except Exception:
+                    raw = b""
+                records = [raw[i:i+lrecl] for i in range(0, len(raw), lrecl)] if raw else []
+            if records:
+                try:
+                    self.dataset_mgr.db.execute("DELETE FROM omf_dataset_records WHERE dsn = ?;", (dsn.upper(),))
+                except Exception:
+                    pass
+                for rec in records:
+                    if not rec:
+                        continue
+                    b = bytes(rec)
+                    if len(b) < lrecl:
+                        b = b.ljust(lrecl, b" ")
+                    if len(b) > lrecl:
+                        b = b[:lrecl]
+                    try:
+                        self.dataset_mgr.write_record(dsn, b)
+                    except Exception:
+                        pass
+                return
+        # Sequential/default: line-based
+        try:
+            with open(target_file, "rb") as fp:
+                lines = fp.read().splitlines()
+        except Exception:
+            lines = []
+        for line in lines:
+            if line.strip():
+                try:
+                    self.dataset_mgr.write_record(dsn, line)
+                except Exception:
+                    pass
+
+    def _read_indexed_file_records(self, path: Path, lrecl: int, key_off: int, key_len: int) -> Optional[List[bytes]]:
+        """Read a GnuCOBOL indexed file sequentially via a generated helper."""
+        cobc = shutil.which("cobc")
+        cobcrun = shutil.which("cobcrun")
+        if not cobc or not cobcrun or lrecl <= 0:
+            return None
+        # Build record layout with explicit key field when available.
+        if key_len > 0 and key_off >= 0 and (key_off + key_len) <= lrecl:
+            pre = key_off
+            post = lrecl - (key_off + key_len)
+            rec_def = f"       01  REC.\n           05 FILLER PIC X({pre}).\n           05 REC-KEY PIC X({key_len}).\n           05 FILLER PIC X({post}).\n"
+            key_clause = "                  RECORD KEY IS REC-KEY\n"
+        else:
+            rec_def = f"       01  REC PIC X({lrecl}).\n"
+            key_clause = ""
+        prog = (
+            "       IDENTIFICATION DIVISION.\n"
+            "       PROGRAM-ID. OMFIXDMP.\n"
+            "       ENVIRONMENT DIVISION.\n"
+            "       INPUT-OUTPUT SECTION.\n"
+            "       FILE-CONTROL.\n"
+            "           SELECT INFILE ASSIGN TO DYNIN\n"
+            "                  ORGANIZATION IS INDEXED\n"
+            "                  ACCESS MODE IS SEQUENTIAL\n"
+            f"{key_clause}"
+            "                  FILE STATUS IS FS.\n"
+            "           SELECT OUTFILE ASSIGN TO DYNOUT\n"
+            "                  ORGANIZATION IS SEQUENTIAL.\n"
+            "       DATA DIVISION.\n"
+            "       FILE SECTION.\n"
+            "       FD  INFILE.\n"
+            f"{rec_def}"
+            "       FD  OUTFILE.\n"
+            f"       01  OUTREC PIC X({lrecl}).\n"
+            "       WORKING-STORAGE SECTION.\n"
+            "       01  FS PIC XX VALUE SPACES.\n"
+            "       PROCEDURE DIVISION.\n"
+            "           OPEN INPUT INFILE.\n"
+            "           IF FS NOT = '00' AND FS NOT = '05'\n"
+            "              GOBACK\n"
+            "           END-IF.\n"
+            "           OPEN OUTPUT OUTFILE.\n"
+            "           PERFORM UNTIL 1 = 2\n"
+            "              READ INFILE NEXT RECORD\n"
+            "                 AT END EXIT PERFORM\n"
+            "              END-READ\n"
+            "              IF FS = '00'\n"
+            "                 MOVE REC TO OUTREC\n"
+            "                 WRITE OUTREC\n"
+            "              ELSE\n"
+            "                 EXIT PERFORM\n"
+            "              END-IF\n"
+            "           END-PERFORM.\n"
+            "           CLOSE INFILE.\n"
+            "           CLOSE OUTFILE.\n"
+            "           GOBACK.\n"
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="omf_ixdump_") as td:
+                td_path = Path(td)
+                src = td_path / "OMFIXDMP.cbl"
+                src.write_text(prog, encoding="utf-8")
+                out = td_path / ("OMFIXDMP.dylib" if __import__("platform").system().lower() == "darwin" else "OMFIXDMP.so")
+                build = subprocess.run([cobc, "-m", "-O2", "-o", str(out), str(src)], capture_output=True)
+                if build.returncode != 0:
+                    return None
+                alt = out.with_suffix(".so" if out.suffix == ".dylib" else ".dylib")
+                try:
+                    if not alt.exists():
+                        shutil.copy2(out, alt)
+                except Exception:
+                    pass
+                outseq = td_path / "out.seq"
+                env = dict(os.environ)
+                env["COB_LIBRARY_PATH"] = str(td_path) + os.pathsep + env.get("COB_LIBRARY_PATH", "")
+                env["DD_DYNIN"] = str(path)
+                env["DYNIN"] = str(path)
+                env["DD_DYNOUT"] = str(outseq)
+                env["DYNOUT"] = str(outseq)
+                res = subprocess.run([cobcrun, "OMFIXDMP"], env=env, capture_output=True)
+                if res.returncode != 0 or not outseq.exists():
+                    return None
+                data = outseq.read_bytes()
+                # sequential fixed records: split by lrecl chunks (or lines)
+                if b"\n" in data:
+                    lines = data.splitlines()
+                    return [l[:lrecl].ljust(lrecl, b" ") for l in lines if l]
+                return [data[i:i+lrecl] for i in range(0, len(data), lrecl) if data[i:i+lrecl].strip(b"\x00")]
+        except Exception:
+            return None
 
     def _get_sysin_text(self, dd_map: Dict[str, JclDdStatement]) -> str:
         sysin_dd = dd_map.get("SYSIN") or dd_map.get("SYSTSIN")
         if sysin_dd and sysin_dd.instream_data:
-            return sysin_dd.instream_data
+            return self._substitute_symbols(sysin_dd.instream_data)
         return ""
+
+    def _ensure_bridge_host(self, env: Dict[str, str]) -> None:
+        """Start an embedded CICS/SQL host for batch COBOL bridge calls when none is configured."""
+        if os.environ.get("OMF_CICS_PORT") or env.get("OMF_CICS_PORT"):
+            return
+        if self._sql_host is not None and self._sql_host_port:
+            env["OMF_CICS_PORT"] = str(self._sql_host_port)
+            return
+        if self.air is None:
+            return
+        try:
+            from omf.runtime.cics.host import CicsHost
+            host = CicsHost(self.air, self.dataset_mgr, host="127.0.0.1", port=0, build_dir=self.build_dir)
+            port = host.start()
+            self._sql_host = host
+            self._sql_host_port = port
+            env["OMF_CICS_PORT"] = str(port)
+        except Exception:
+            pass
 
     def _run_cobol_program(
         self, pgm: str, parm: Optional[str], dd_map: Dict[str, JclDdStatement], env: Dict[str, str]
@@ -275,23 +502,97 @@ class JesJobExecutor:
         """Executes compiled COBOL binary or module using cobcrun."""
         bin_path = self.build_dir / pgm
         mod_path = self.build_dir / f"{pgm}.so"
+        mod_dylib = self.build_dir / f"{pgm}.dylib"
 
         sysin_data = self._get_sysin_text(dd_map)
         input_bytes = sysin_data.encode("latin-1") if sysin_data else None
+        self._ensure_bridge_host(env)
+
+        # Mainframe-style JCL PARM: module expects a PARM-BUFFER (length + data).
+        if parm and not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+            return self._run_cobol_program_with_parm(pgm, parm, env, input_bytes)
 
         # Pass JCL PARM if specified
         parm_args = [parm] if parm else []
 
         if bin_path.is_file() and os.access(bin_path, os.X_OK):
             cmd = [str(bin_path)] + parm_args
-        elif mod_path.is_file() or bin_path.is_file():
+        elif mod_path.is_file() or mod_dylib.is_file() or bin_path.is_file():
             cobcrun = shutil.which("cobcrun") or "cobcrun"
-            cmd = [cobcrun, "-M", str(self.build_dir), pgm] + parm_args
+            env = dict(env)
+            env["COB_LIBRARY_PATH"] = str(self.build_dir) + os.pathsep + env.get("COB_LIBRARY_PATH", "")
+            cmd = [cobcrun, pgm] + parm_args
         else:
             return 8, "", f"Program executable or module '{pgm}' not found in {self.build_dir}"
 
         res = subprocess.run(cmd, env=env, input=input_bytes, capture_output=True)
         return res.returncode, res.stdout.decode("latin-1", errors="replace"), res.stderr.decode("latin-1", errors="replace")
+
+    def _run_cobol_program_with_parm(
+        self, pgm: str, parm: str, env: Dict[str, str], input_bytes: Optional[bytes]
+    ) -> Tuple[int, str, str]:
+        """Run a COBOL module with a mainframe-style PARM buffer (length + data)."""
+        cobc = shutil.which("cobc")
+        cobcrun = shutil.which("cobcrun") or "cobcrun"
+        if not cobc:
+            run_env = dict(env)
+            run_env["COB_LIBRARY_PATH"] = str(self.build_dir) + os.pathsep + env.get("COB_LIBRARY_PATH", "")
+            cmd = [cobcrun, pgm, parm]
+            res = subprocess.run(cmd, env=run_env, input=input_bytes, capture_output=True)
+            return res.returncode, res.stdout.decode("latin-1", errors="replace"), res.stderr.decode("latin-1", errors="replace")
+        parm_text = str(parm)[:256]
+        parm_len = len(parm_text)
+        safe = parm_text.replace("'", "''")
+        wrapper = (
+            "       IDENTIFICATION DIVISION.\n"
+            "       PROGRAM-ID. OMFPARML.\n"
+            "       DATA DIVISION.\n"
+            "       WORKING-STORAGE SECTION.\n"
+            f"       01 P-LEN PIC 9(4) BINARY VALUE {parm_len}.\n"
+            f"       01 P-DATA PIC X(256) VALUE '{safe}'.\n"
+            "       01 P-BUF.\n"
+            "          05 P-BUF-LEN PIC 9(4) BINARY.\n"
+            "          05 P-BUF-DATA PIC X(256).\n"
+            "       PROCEDURE DIVISION.\n"
+            "           MOVE P-LEN TO P-BUF-LEN.\n"
+            "           MOVE P-DATA TO P-BUF-DATA.\n"
+            f"           CALL '{pgm.upper()}' USING P-BUF.\n"
+            "           GOBACK.\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="omf_parm_") as td:
+            td_path = Path(td)
+            src = td_path / "OMFPARML.cbl"
+            src.write_text(wrapper, encoding="utf-8")
+            out = td_path / ("OMFPARML.dylib" if __import__("platform").system().lower() == "darwin" else "OMFPARML.so")
+            build = subprocess.run([cobc, "-m", "-O2", "-o", str(out), str(src)], capture_output=True)
+            if build.returncode != 0:
+                run_env = dict(env)
+                run_env["COB_LIBRARY_PATH"] = str(self.build_dir) + os.pathsep + env.get("COB_LIBRARY_PATH", "")
+                cmd = [cobcrun, pgm, parm]
+                res = subprocess.run(cmd, env=run_env, input=input_bytes, capture_output=True)
+                return res.returncode, res.stdout.decode("latin-1", errors="replace"), res.stderr.decode("latin-1", errors="replace")
+            if out.suffix == ".dylib":
+                alt = out.with_suffix(".so")
+            else:
+                alt = out.with_suffix(".dylib")
+            try:
+                if not alt.exists():
+                    shutil.copy2(out, alt)
+            except Exception:
+                pass
+            run_env = dict(env)
+            run_env["COB_LIBRARY_PATH"] = (
+                str(td_path)
+                + os.pathsep
+                + str(self.build_dir)
+                + os.pathsep
+                + env.get("COB_LIBRARY_PATH", "")
+            )
+            # Rely on COB_LIBRARY_PATH; do not use -M with a temp dir path because
+            # cobcrun treats the basename as a preload module name.
+            cmd = [cobcrun, "OMFPARML"]
+            res = subprocess.run(cmd, env=run_env, input=input_bytes, capture_output=True)
+            return res.returncode, res.stdout.decode("latin-1", errors="replace"), res.stderr.decode("latin-1", errors="replace")
 
     def _run_ikjeft01(
         self, dd_map: Dict[str, JclDdStatement], env: Dict[str, str]
@@ -300,12 +601,12 @@ class JesJobExecutor:
         systsin_dd = dd_map.get("SYSTSIN")
         systsin = ""
         if systsin_dd and systsin_dd.instream_data:
-            systsin = systsin_dd.instream_data
+            systsin = self._substitute_symbols(systsin_dd.instream_data)
         elif systsin_dd and getattr(systsin_dd, "path", None):
             try:
                 p = Path(getattr(systsin_dd, "path"))
                 if p.is_file():
-                    systsin = p.read_text(encoding="latin-1", errors="replace")
+                    systsin = self._substitute_symbols(p.read_text(encoding="latin-1", errors="replace"))
             except Exception:
                 systsin = ""
         if not systsin:
@@ -314,12 +615,12 @@ class JesJobExecutor:
         sysin_dd = dd_map.get("SYSIN")
         sysin = ""
         if sysin_dd and sysin_dd.instream_data:
-            sysin = sysin_dd.instream_data
+            sysin = self._substitute_symbols(sysin_dd.instream_data)
         elif sysin_dd and getattr(sysin_dd, "path", None):
             try:
                 p = Path(getattr(sysin_dd, "path"))
                 if p.is_file():
-                    sysin = p.read_text(encoding="latin-1", errors="replace")
+                    sysin = self._substitute_symbols(p.read_text(encoding="latin-1", errors="replace"))
             except Exception:
                 sysin = ""
 
@@ -343,6 +644,10 @@ class JesJobExecutor:
 
         m_run = re.search(r"RUN\s+PROGRAM\s*\(\s*([A-Z0-9_\-]+)\s*\)", systsin, re.IGNORECASE)
         m_call = re.search(r"CALL\s+['\"]?([A-Z0-9_\-]+)['\"]?", systsin, re.IGNORECASE)
+        m_parm = re.search(r"\bPARMS?\s*\(\s*'([^']*)'\s*\)", systsin, re.IGNORECASE | re.DOTALL)
+        if not m_parm:
+            m_parm = re.search(r"\bPARMS?\s*\(\s*([^\s\)]+)\s*\)", systsin, re.IGNORECASE)
+        parm = m_parm.group(1) if m_parm else None
 
         target_pgm = ""
         if m_run:
@@ -352,7 +657,7 @@ class JesJobExecutor:
 
         if target_pgm:
             self._last_ikjeft01_not_run = []
-            return self._run_cobol_program(target_pgm, None, dd_map, env)
+            return self._run_cobol_program(target_pgm, parm, dd_map, env)
 
         self._last_ikjeft01_not_run = []
         return 8, "", "IKJEFT01: No target program specified in SYSTSIN"

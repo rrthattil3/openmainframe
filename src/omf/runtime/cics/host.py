@@ -55,6 +55,9 @@ class CicsSessionState:
     ran_screens: List[str] = field(default_factory=list)
     ran_codes: List[str] = field(default_factory=list)
     ran_records: List[str] = field(default_factory=list)
+    enq_resources: Dict[str, str] = field(default_factory=dict)
+    child_tasks: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    last_consumed_fingerprint: str = ""
 
 
 class CicsHost:
@@ -91,6 +94,8 @@ class CicsHost:
         self._tls = threading.local()
         self._ddl_applied = False
         self._default_session = self._get_or_create_session("default")
+        # Shared channel containers for async child tasks (generic best-effort).
+        self.shared_containers: Dict[str, bytes] = {}
         from omf.runtime.ims.dli import DliService
         from omf.runtime.mq.service import MqService
 
@@ -324,9 +329,17 @@ class CicsHost:
             self._cics_trace(session, event="invalidate_input", reason=reason)
         self._set_input_state(session, b"", "", "", consumed=True, source="none")
 
+    def _input_fingerprint(self, data: bytes, map_name: str = "", mapset_name: str = "") -> str:
+        return f"{self._norm_map_name(mapset_name)}:{self._norm_map_name(map_name)}:{len(data or b'')}:{(data or b'')[:64].hex()}"
+
     def _mark_input_consumed(self, session: CicsSessionState) -> None:
         session.input_state.consumed = True
         session.last_received_data = session.input_state.data
+        session.last_consumed_fingerprint = self._input_fingerprint(
+            session.input_state.data,
+            session.input_state.map_name,
+            session.input_state.mapset_name,
+        )
 
     def _receive_map_compatible(self, session: CicsSessionState, req_map: str, req_mapset: str) -> bool:
         st = session.input_state
@@ -386,6 +399,27 @@ class CicsHost:
             sent_map = self._norm_map_name(s.last_sent_map)
             sent_mapset = self._norm_map_name(s.last_sent_mapset)
             source = "map" if sent_map or sent_mapset else "none"
+
+            # Generic pseudo-conversational handoff: RETURN TRANSID sets next_trans.
+            # The follow-up request must not replay stale previous-screen input into
+            # the new transaction. Run the target as a clean first entry so it can
+            # SEND its initial map. Only for cross-transaction handoffs (not same-transid).
+            handoff = (
+                bool(s.next_transaction)
+                and trans_id == self._norm_map_name(s.next_transaction)
+                and self._norm_map_name(s.active_transaction) != trans_id
+            )
+            if handoff:
+                s.active_transaction = trans_id
+                s.next_transaction = ""
+                input_data = b""
+                sent_map = ""
+                sent_mapset = ""
+                source = "none"
+                aid = b"\x7d"
+                aid_hex = "7D"
+                self._cics_trace(s, event="handoff_prime", request_id=request_id, trans_id=trans_id)
+
             self._set_input_state(
                 s,
                 input_data,
@@ -925,14 +959,32 @@ class CicsHost:
             return (0, 0, 0, b"", b"")
 
         if "CONTAINER" in cmd_u and ("PUT" in cmd_u or "GET" in cmd_u):
-            key = self._container_key(arg1, arg2)
+            chan = (arg2 or "").strip()
+            if not chan and "GET" in cmd_u:
+                chan = (getattr(s, "last_fetch_channel", "") or "").strip()
+            key = self._container_key(arg1, chan or arg2)
             if "PUT" in cmd_u:
                 s.containers[key] = data or b""
+                self.shared_containers[key] = data or b""
                 s.last_resp, s.last_resp2 = 0, 0
                 self._note_code(s, "0")
                 self._sync_legacy_aliases(s)
                 return (0, 0, 0, b"", b"")
             payload = s.containers.get(key)
+            if payload is None:
+                payload = self.shared_containers.get(key)
+            # Fallback: if channel was blank, try any container with same name.
+            if payload is None and not (arg2 or "").strip():
+                want = (arg1 or "").strip().upper()
+                for k, v in s.containers.items():
+                    if k.endswith("::" + want) or k.upper() == want:
+                        payload = v
+                        break
+                if payload is None:
+                    for k, v in self.shared_containers.items():
+                        if k.endswith("::" + want) or k.upper() == want:
+                            payload = v
+                            break
             if payload is None:
                 self._note_not_run(s, "cics", f"GET CONTAINER {key}", "container not found")
                 s.last_resp, s.last_resp2 = 16, 0
@@ -959,6 +1011,88 @@ class CicsHost:
             except Exception:
                 pass
             s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # BIF DEEDIT (generic numeric de-edit)
+        if cmd_u in ("BIF_DEEDIT", "BIF"):
+            raw = (data or b"").decode("latin-1", errors="replace")
+            digits = "".join(ch for ch in raw if ch.isdigit())
+            sign = "-" if raw[:1] == "-" or raw.lstrip()[:1] == "-" else ""
+            cleaned = (sign + digits) if digits else ""
+            if length and length > 0:
+                if cleaned:
+                    num = digits[-(length - (1 if sign else 0)):] if digits else ""
+                    out_str = (sign + num).rjust(length, "0") if num else ("0" * length)
+                    out = out_str[-length:].encode("latin-1", errors="replace")
+                else:
+                    out = (b"0" * length)
+            else:
+                out = cleaned.encode("latin-1", errors="replace")
+            s.last_resp, s.last_resp2 = 0, 0
+            self._note_code(s, "0")
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(out), out, b"")
+
+        # ENQ/DEQ resource (generic named serialization)
+        if cmd_u in ("ENQ_RESOURCE", "DEQ_RESOURCE", "ENQ", "DEQ"):
+            res_name = (data or b"").decode("latin-1", errors="replace")
+            if length and length > 0:
+                res_name = res_name[: int(length)]
+            res_name = res_name.strip() or (arg1 or "").strip() or "_"
+            if cmd_u.startswith("ENQ"):
+                s.enq_resources[res_name] = s.session_id
+            else:
+                s.enq_resources.pop(res_name, None)
+            s.last_resp, s.last_resp2 = 0, 0
+            self._note_code(s, "0")
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # RUN TRANSID (generic child task dispatch - deterministic local completion)
+        if cmd_u == "RUN_TRANSID":
+            tran = (arg1 or "").strip().upper()
+            chan = (arg2 or "").strip()
+            child_id = (data or b"").decode("latin-1", errors="replace").strip()
+            if not child_id:
+                child_id = f"CH{len(s.child_tasks)+1:06d}"
+            # Generic best-effort: mark child completed normally.
+            # (Full child execution requires async bridge/program orchestration.)
+            compstatus = 276  # DFHVALUE(NORMAL)
+            abcode = ""
+            s.child_tasks[child_id] = {"transid": tran, "channel": chan, "status": "completed", "abcode": abcode, "compstatus": compstatus}
+            s.last_resp, s.last_resp2 = 0, 0
+            self._note_code(s, "0")
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(child_id.encode("latin-1")), child_id.encode("latin-1"), b"")
+
+        # FETCH CHILD / FETCH ANY (generic)
+        if cmd_u in ("FETCH_CHILD", "FETCH"):
+            child_id = (data or b"").decode("latin-1", errors="replace").strip()
+            task = None
+            if child_id and child_id in s.child_tasks:
+                task = s.child_tasks.pop(child_id)
+            elif s.child_tasks:
+                k = next(iter(s.child_tasks))
+                task = s.child_tasks.pop(k)
+                child_id = k
+            if task is None:
+                s.last_resp, s.last_resp2 = 16, 0
+                self._note_not_run(s, "cics", "FETCH CHILD", "no completed child task")
+                self._sync_legacy_aliases(s)
+                return (16, 0, 0, b"", b"")
+            out = (child_id or "").encode("latin-1")
+            compstatus = int((task or {}).get("compstatus") or 276)
+            s.last_fetch_channel = (task or {}).get("channel", "") or ""
+            s.last_resp, s.last_resp2 = 0, compstatus
+            self._note_code(s, "0")
+            self._sync_legacy_aliases(s)
+            return (0, compstatus, len(out), out, b"")
+
+        # INQUIRE/SET TERMINAL (generic no-op)
+        if cmd_u in ("INQUIRE_TERMINAL", "SET_TERMINAL"):
+            s.last_resp, s.last_resp2 = 0, 0
+            self._note_code(s, "0")
             self._sync_legacy_aliases(s)
             return (0, 0, 0, b"", b"")
 
@@ -1117,6 +1251,58 @@ class CicsHost:
             self._note_code(session, "0")
 
     # ---------- SQL runtime (M1 scaffold) ----------
+    def _run_child_program_sync(self, transid: str, program: str, channel: str, session: CicsSessionState) -> None:
+        """Best-effort synchronous child execution. Runs the mapped program so it can
+        read/write shared channel containers. Generic and timeout-bounded."""
+        try:
+            prog = (program or "").strip().upper()
+            if not prog:
+                return
+            mod = self.build_dir / f"{prog}.so"
+            mod2 = self.build_dir / f"{prog}.dylib"
+            if not mod.exists() and not mod2.exists():
+                return
+            cobc = shutil.which("cobc")
+            cobcrun = shutil.which("cobcrun") or "cobcrun"
+            if not cobc:
+                return
+            wrapper = (
+                "       IDENTIFICATION DIVISION.\n"
+                "       PROGRAM-ID. OMFCHILD.\n"
+                "       DATA DIVISION.\n"
+                "       WORKING-STORAGE SECTION.\n"
+                "       01  WS-COMM PIC X(1) VALUE SPACE.\n"
+                "       LINKAGE SECTION.\n"
+                "       01  DFHEIBLK PIC X(1).\n"
+                "       01  DFHCOMMAREA PIC X(1).\n"
+                "       PROCEDURE DIVISION.\n"
+                f"           CALL '{prog}' USING DFHEIBLK DFHCOMMAREA.\n"
+                "           GOBACK.\n"
+            )
+            with __import__("tempfile").TemporaryDirectory(prefix="omf_child_") as td:
+                td_path = Path(td)
+                src = td_path / "OMFCHILD.cbl"
+                src.write_text(wrapper, encoding="utf-8")
+                out = td_path / ("OMFCHILD.dylib" if platform.system().lower() == "darwin" else "OMFCHILD.so")
+                build = subprocess.run([cobc, "-m", "-O2", "-o", str(out), str(src)], capture_output=True)
+                if build.returncode != 0:
+                    return
+                alt = out.with_suffix(".so" if out.suffix == ".dylib" else ".dylib")
+                try:
+                    if not alt.exists():
+                        shutil.copy2(out, alt)
+                except Exception:
+                    pass
+                env = dict(os.environ)
+                env["COB_LIBRARY_PATH"] = str(td_path) + os.pathsep + str(self.build_dir) + os.pathsep + env.get("COB_LIBRARY_PATH", "")
+                env["OMF_CICS_PORT"] = str(self.port)
+                try:
+                    subprocess.run([cobcrun, "OMFCHILD"], env=env, capture_output=True, timeout=5)
+                except Exception:
+                    pass
+        except Exception:
+            return
+
     def process_sql_command(
         self,
         op: str,

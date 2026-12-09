@@ -173,7 +173,7 @@ class JclParser:
                 is_instream = bool(re.search(r"(?:^|\s)(\*|DATA)(?:\s|$|,)", dd_body, re.IGNORECASE))
 
                 dsn = None
-                dsn_m = re.search(r"\b(?:DSN|DSNAME)=([A-Z0-9#@\$\.\+\-\(\)]+)", dd_body, re.IGNORECASE)
+                dsn_m = re.search(r"\b(?:DSN|DSNAME)=([A-Z0-9_#@\$\.\+\-\(\)]+)", dd_body, re.IGNORECASE)
                 if dsn_m:
                     dsn = dsn_m.group(1).upper()
 

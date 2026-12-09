@@ -40,9 +40,10 @@ def run_ikjeft01_db2_admin(
     results: List[Db2AdminResult] = []
     if has_bind:
         results.append(_handle_bind(text, db2_backend=db2_backend))
-    if target == "DSNTIAD":
-        results.append(_handle_dsntiad(sysin or "", db, db2_backend=db2_backend))
-    elif target in {"DSNTIAUL", "DSNTEP2", "DSNTEP4"}:
+    if target in {"DSNTIAD", "DSNTEP2", "DSNTEP4"}:
+        # Generic DB2 SQL-execution utilities: run SYSIN SQL against configured backend.
+        results.append(_handle_sql_utility(target, sysin or "", db, db2_backend=db2_backend))
+    elif target == "DSNTIAUL":
         results.append(
             Db2AdminResult(
                 cc=8,
@@ -101,17 +102,18 @@ def _handle_bind(systsin: str, *, db2_backend: str) -> Db2AdminResult:
     )
 
 
-def _handle_dsntiad(sysin: str, db: Any, *, db2_backend: str) -> Db2AdminResult:
+def _handle_sql_utility(utility: str, sysin: str, db: Any, *, db2_backend: str) -> Db2AdminResult:
+    """Execute SYSIN SQL for DSNTIAD/DSNTEP2/DSNTEP4-style utilities generically."""
     statements = split_sql_statements(sysin)
     if not statements:
         return Db2AdminResult(
             cc=4,
-            stdout="DSNTIAD: no SQL statements found in SYSIN.\n",
+            stdout=f"{utility}: no SQL statements found in SYSIN.\n",
             stderr="",
             not_run=[],
         )
 
-    out: List[str] = [f"DSNTIAD compatibility ({db2_backend}):"]
+    out: List[str] = [f"{utility} SQL execution ({db2_backend}):"]
     not_run: List[Dict[str, str]] = []
     cc = 0
     conn = db.connect()
@@ -155,7 +157,7 @@ def _handle_dsntiad(sysin: str, db: Any, *, db2_backend: str) -> Db2AdminResult:
             not_run.append({"kind": "db2-admin", "statement": summarize(stmt), "reason": msg})
             cc = max(cc, 8)
 
-    stderr = "" if cc < 8 else "DSNTIAD completed with unsupported/failed statements"
+    stderr = "" if cc < 8 else f"{utility} completed with unsupported/failed statements"
     return Db2AdminResult(cc=cc, stdout="\n".join(out) + "\n", stderr=stderr, not_run=not_run)
 
 
