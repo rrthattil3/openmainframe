@@ -1,12 +1,25 @@
 """Source format normalization (expanding tabs and stripping sequence area 73-80 in fixed format)."""
 
+import re
+
 
 class FormatNormalizer:
     """Normalizes fixed-format COBOL and copybooks, expanding tabs and trimming to column 72."""
 
+    _DEBUGGING_MODE_RE = re.compile(
+        r"^\s*(?![\*/]).*\bSOURCE-COMPUTER\b.*\bWITH\s+DEBUGGING\s+MODE\b",
+        re.IGNORECASE,
+    )
+
     @staticmethod
     def normalize_fixed_format(content: str) -> str:
         lines = content.splitlines()
+        # IBM default: D/d in indicator column (7) are comments unless WITH DEBUGGING MODE.
+        debugging = any(
+            FormatNormalizer._DEBUGGING_MODE_RE.match(line)
+            for line in lines
+            if line and not (len(line) >= 7 and line[6] in "*")
+        )
         normalized_lines = []
 
         for line in lines:
@@ -25,6 +38,15 @@ class FormatNormalizer:
                         col += 1
             else:
                 expanded = line
+
+            # Without debugging mode, treat fixed-format debug lines as comments so
+            # EXEC CICS/SQL on those lines is not translated into live code.
+            if (
+                not debugging
+                and len(expanded) >= 7
+                and expanded[6] in ("D", "d")
+            ):
+                expanded = expanded[:6] + "*" + expanded[7:]
 
             # In IBM standard fixed format COBOL, columns 73-80 are identification/sequence fields
             # Truncating to column 72 prevents sequence numbers from leaking into Area B on replacement

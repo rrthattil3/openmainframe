@@ -22,6 +22,7 @@ class DliTranslator:
            05  OMF-DLI-FUNC    PIC X(4) VALUE SPACES.
            05  OMF-DLI-PCB     PIC S9(4) COMP VALUE 1.
            05  OMF-DLI-SEG     PIC X(8) VALUE SPACES.
+           05  OMF-DLI-KEY     PIC X(256) VALUE SPACES.
     """
 
     @classmethod
@@ -69,7 +70,15 @@ class DliTranslator:
             return "           MOVE 'II' TO DIBSTAT", "unsupported", "Empty EXEC DLI statement."
 
         verb = tokens[0].upper()
-        aliases = {"SCHEDULE": "SCHD", "TERMINATE": "TERM", "CHKPT": "CHKP"}
+        aliases = {
+            "SCHEDULE": "SCHD",
+            "TERMINATE": "TERM",
+            "CHKPT": "CHKP",
+            # Hold-form gets: map to GU/GN/GNP (hold is optional for verification)
+            "GHU": "GU",
+            "GHN": "GN",
+            "GHNP": "GNP",
+        }
         norm = aliases.get(verb, verb[:4] if len(verb) > 4 else verb)
         known = {"SCHD", "TERM", "CHKP", "GU", "GN", "GNP", "ISRT", "REPL", "DLET"}
         if norm not in known and verb not in known:
@@ -82,6 +91,16 @@ class DliTranslator:
 
         seg_m = re.search(r"\bSEGMENT\s*\(\s*([^\s\)]+)\s*\)", stmt, re.IGNORECASE)
         into_m = re.search(r"\b(?:INTO|FROM)\s*\(\s*([^\s\)]+)\s*\)", stmt, re.IGNORECASE)
+        pcb_m = re.search(r"\bPCB\s*\(\s*([0-9]+|[^\s\)]+)\s*\)", stmt, re.IGNORECASE)
+        # WHERE(field=hostvar) or WHERE(field = 'lit')
+        where_m = re.search(
+            r"\bWHERE\s*\(\s*([A-Z0-9_\-]+)\s*=\s*([^\s\)]+)\s*\)",
+            stmt,
+            re.IGNORECASE,
+        )
+        # PSB(name) on SCHEDULE
+        psb_m = re.search(r"\bPSB\s*\(\s*([^\s\)]+)\s*\)", stmt, re.IGNORECASE)
+
         seg_name = seg_m.group(1).strip().upper() if seg_m else ""
         if seg_name.startswith("'") or seg_name.startswith('"'):
             seg_literal = seg_name.strip("'\"")
@@ -93,12 +112,43 @@ class DliTranslator:
             seg_move = "MOVE SPACES TO OMF-DLI-SEG"
         buf_name = into_m.group(1).strip().upper() if into_m else "OMF-DLI-FUNC"
 
-        # Runtime sets DIBSTAT. Do not fabricate success before the call.
-        emission = f"""           MOVE '{verb}' TO OMF-DLI-FUNC
-           {seg_move}
-           CALL 'OMFDLI' USING BY REFERENCE OMF-DLI-FUNC
-               BY REFERENCE OMF-DLI-SEG
-               BY REFERENCE {buf_name}
-               BY REFERENCE DIBSTAT"""
-        return emission, "supported", f"{verb} dispatched to OMF DL/I runtime."
+        pcb_moves = ["MOVE 1 TO OMF-DLI-PCB"]
+        if pcb_m:
+            pcb_tok = pcb_m.group(1).strip()
+            if pcb_tok.isdigit():
+                pcb_moves = [f"MOVE {int(pcb_tok)} TO OMF-DLI-PCB"]
+            else:
+                pcb_moves = [f"MOVE {pcb_tok.upper()} TO OMF-DLI-PCB"]
 
+        key_moves = ["MOVE SPACES TO OMF-DLI-KEY"]
+        if where_m:
+            rhs = where_m.group(2).strip()
+            if (rhs.startswith("'") and rhs.endswith("'")) or (rhs.startswith('"') and rhs.endswith('"')):
+                lit = rhs.strip("'\"")
+                key_moves = [f'MOVE "{lit}" TO OMF-DLI-KEY']
+            else:
+                key_moves = [f"MOVE {rhs.upper()} TO OMF-DLI-KEY"]
+        elif verb == "SCHD" and psb_m:
+            # Stash PSB name in key field for host scheduling / diagnostics
+            psb_tok = psb_m.group(1).strip().upper().strip("'\"")
+            key_moves = [f'MOVE "{psb_tok}" TO OMF-DLI-KEY']
+
+        # Runtime sets DIBSTAT. Do not fabricate success before the call.
+        # Protocol via OMFDLI: func, seg, buf, status, pcb, key
+        emission_lines = [
+            f"           MOVE '{verb}' TO OMF-DLI-FUNC",
+            f"           {seg_move}",
+        ]
+        for line in pcb_moves + key_moves:
+            emission_lines.append(f"           {line}")
+        emission_lines.extend(
+            [
+                f"           CALL 'OMFDLI' USING BY REFERENCE OMF-DLI-FUNC",
+                f"               BY REFERENCE OMF-DLI-SEG",
+                f"               BY REFERENCE {buf_name}",
+                f"               BY REFERENCE DIBSTAT",
+                f"               BY REFERENCE OMF-DLI-PCB",
+                f"               BY REFERENCE OMF-DLI-KEY",
+            ]
+        )
+        return "\n".join(emission_lines), "supported", f"{verb} dispatched to OMF DL/I runtime."

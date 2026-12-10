@@ -178,7 +178,7 @@ class SqlTranslator:
             "           05  OMF-SQL-OP              PIC X(16) VALUE SPACES.\n"
             "           05  OMF-SQL-STMT            PIC X(512) VALUE SPACES.\n"
             "           05  OMF-SQL-CURSOR          PIC X(32) VALUE SPACES.\n"
-            "           05  OMF-SQL-HOSTS           PIC X(256) VALUE SPACES.\n"
+            "           05  OMF-SQL-HOSTS           PIC X(1024) VALUE SPACES.\n"
             "           05  OMF-SQL-RCODE           PIC S9(9) COMP VALUE 0.\n"
         )
         ws = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", source_code, re.IGNORECASE)
@@ -290,14 +290,40 @@ class SqlTranslator:
         if not match:
             return {}
         body = match.group(2).strip()
-        inputs = [name.upper() for name in cls._host_names(body) if name.upper() not in set(cls._into_targets(body))]
+        inputs, _outputs, _exec = cls._split_host_roles(body)
         return {"name": match.group(1).upper(), "sql": body, "inputs": inputs}
 
     @classmethod
     def _split_host_roles(cls, stmt: str) -> Tuple[List[str], List[str], str]:
+        """Classify host vars for OMFSQL meta.
+
+        Outputs = INTO targets (SELECT/FETCH host list only; never INSERT INTO table).
+        Inputs = hosts appearing outside that host INTO list (WHERE/HAVING/ON/VALUES/SET).
+        Names reused in both INTO and WHERE remain inputs (bind keys) *and* outputs
+        (row overwrite) — classic COBOL SELECT.
+        """
         outputs = cls._into_targets(stmt)
-        output_set = set(outputs)
-        inputs = [name.upper() for name in cls._host_names(stmt) if name.upper() not in output_set]
+        # Strip SELECT/FETCH INTO host list so WHERE/predicate hosts are visible even
+        # when they reuse the same :HV names as INTO targets. Do NOT strip INSERT INTO
+        # <table> — that would erase VALUES (:hv…) and yield in=0.
+        if re.match(r"\s*INSERT\b", stmt or "", flags=re.IGNORECASE):
+            without_into = stmt or ""
+        else:
+            without_into = re.sub(
+                r"\bINTO\s+.*?(?=\bFROM\b|\bWHERE\b|\bGROUP\b|\bHAVING\b|\bORDER\b|\bFOR\b|$)",
+                " ",
+                stmt or "",
+                count=1,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+        inputs: List[str] = []
+        seen: set = set()
+        for name in cls._host_names(without_into):
+            upper = name.upper()
+            if upper in seen:
+                continue
+            seen.add(upper)
+            inputs.append(upper)
         exec_text = re.sub(r":[A-Z0-9_\-]+", "?", stmt or "", flags=re.IGNORECASE)
         exec_text = re.sub(r"\bINTO\s+\?(?:\s*,\s*\?)*", " ", exec_text, count=1, flags=re.IGNORECASE)
         return inputs, outputs, " ".join(exec_text.split())
@@ -315,7 +341,7 @@ class SqlTranslator:
         op_clean = (op or "").strip().upper() or "SQL"
         inputs = [name.upper() for name in (inputs or [])]
         outputs = [name.upper() for name in (outputs or [])]
-        if len(inputs) + len(outputs) > 8:
+        if len(inputs) + len(outputs) > 32:
             return cls._emit_unsupported(stmt, dot)
         stmt_clean = cls._clean_statement(exec_text or stmt)
         stmt_clean = re.sub(r":[A-Z0-9_\-]+", "?", stmt_clean, flags=re.IGNORECASE)
@@ -336,9 +362,10 @@ class SqlTranslator:
                 "               BY REFERENCE OMF-SQL-HOSTS",
             ]
         )
-        base = len(inputs)
+        # Runtime pack_slots writes INTO/FETCH values at slot 0..out-1 in the
+        # returned hosts buffer (inputs are only used for pre-CALL binding).
         for index, name in enumerate(outputs):
-            start = (base + index) * 32 + 1
+            start = index * 32 + 1
             lines.append(f"           MOVE OMF-SQL-HOSTS({start}:32) TO {name}")
         lines.extend(
             [

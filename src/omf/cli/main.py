@@ -275,13 +275,42 @@ def data_load(app_dir, config_path):
         DatasetManager(db),
         encoding_profile=cfg.services.vsam.encoding_profile,
     )
-    click.echo(f"Loaded {len(result['loaded'])} dataset(s)")
+    click.echo(f"Loaded {len(result['loaded'])} VSAM/PS dataset(s)")
     for item in result["loaded"]:
         click.echo(f"  {item['dataset']}: {item['records']} record(s)")
+    db2_count = len(getattr(air, "db2_tables", {}) or {})
+    if len(result["loaded"]) == 0 and db2_count:
+        click.echo(
+            f"Note: no VSAM/PS datasets were loaded (expected when the app is DB2-backed). "
+            f"Discovered {db2_count} DB2 table(s) — use `omf db apply-ddl {app_dir}` to provision SQLite schema."
+        )
+    elif len(result["loaded"]) == 0:
+        click.echo(
+            "Note: `omf data load` only loads VSAM/PS datasets from LISTCAT/catalog + flat data files. "
+            "DB2 schema/data use `omf db apply-ddl` (and evidenced seed jobs), not this command."
+        )
     if result["unmatched"]:
-        click.echo(f"Unmatched datasets: {len(result['unmatched'])}")
+        # Classify library members vs probable data names for clearer UX
+        library_tokens = (
+            "BIND", "BMS", "CBL", "COB", "COPY", "CPY", "JCL", "LOADLIB", "PROC",
+            "OBJ", "LNK", "MAPLIB", "SOURCE", "INCLUDE",
+        )
+        library_members = []
+        other_unmatched = []
         for name in result["unmatched"]:
-            click.echo(f"  {name}")
+            upper = str(name).upper()
+            if any(tok in upper for tok in library_tokens):
+                library_members.append(name)
+            else:
+                other_unmatched.append(name)
+        if library_members:
+            click.echo(f"Unmatched library/source members (not loadable data): {len(library_members)}")
+            for name in library_members:
+                click.echo(f"  {name}")
+        if other_unmatched:
+            click.echo(f"Unmatched datasets: {len(other_unmatched)}")
+            for name in other_unmatched:
+                click.echo(f"  {name}")
     if result["not_loaded"]:
         click.echo(f"Not loaded: {len(result['not_loaded'])}")
         for item in result["not_loaded"]:
@@ -698,6 +727,209 @@ def db_init(config_path):
     provider = get_database_provider(cfg.database, base_dir=base_dir, db_path=db_path)
     provider.connect()
     click.echo(f"Initialized database: {db_path}")
+
+
+@db_group.command("apply-ddl")
+@click.argument("app_dir", default="./app")
+@click.option("--config", "config_path", default=None, help="Path to omf.toml")
+def db_apply_ddl(app_dir, config_path):
+    """Apply discovered DB2 CREATE TABLE/INDEX artifacts into the local SQLite runtime.
+
+    Discovers evidenced DDL (.sql/.ddl), DCLGEN DECLARE TABLE, and CREATE TABLE
+    embedded in setup/install JCL. Does not invent seed data — tables may be empty.
+    """
+    from omf.runtime.database.provider import get_database_provider
+    from omf.runtime.sql.ddl import apply_discovered_ddl
+
+    base_dir = _base_dir_for_config(config_path)
+    source_path = Path(app_dir)
+    if not source_path.is_absolute():
+        source_path = (base_dir / source_path).resolve()
+    if not source_path.exists():
+        click.echo(f"Error: Application directory '{app_dir}' not found.", err=True)
+        raise SystemExit(1)
+    _require_single_application(source_path)
+    cfg = _load_config(config_path)
+    app_id = ConfigManager.resolve_application_id(cfg, source_root=source_path)
+    air = DiscoveryEngine(source_path, cfg, application_id=app_id).discover()
+    tables = getattr(air, "db2_tables", {}) or {}
+    if not tables:
+        click.echo("No DB2 tables discovered (no .sql/.ddl/DCLGEN/JCL CREATE TABLE artifacts).")
+        raise SystemExit(0)
+    db_path = _resolved_db_path(cfg, base_dir, source_root=source_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db = get_database_provider(cfg.database, base_dir=base_dir, db_path=db_path)
+    applied, skipped = apply_discovered_ddl(db, tables)
+    click.echo(f"Applied {len(applied)} table(s) into {db_path}")
+    for name in applied:
+        click.echo(f"  {name}")
+    if skipped:
+        click.echo(f"Skipped/compat: {len(skipped)}")
+        for item in skipped:
+            click.echo(f"  {item.get('statement')}: {item.get('reason')}")
+    click.echo(
+        "Note: schema only — seed rows require evidenced jobs/programs (e.g. BANKDATA), "
+        "not invented data."
+    )
+
+
+@db_group.command("provision")
+@click.argument("app_dir", default="./app")
+@click.option("--config", "config_path", default=None, help="Path to omf.toml")
+@click.option(
+    "--run-seed/--no-run-seed",
+    default=False,
+    help="Attempt to run evidenced seed programs (e.g. BANKDATA) if compiled binaries exist",
+)
+def db_provision(app_dir, config_path, run_seed):
+    """Provision local SQLite from evidenced DB2 DDL, then report/run evidenced seed programs.
+
+    Never invents business rows. past-app-f typically gets empty tables (DDL only).
+    CBSA apps may evidence BANKDATA PARM in setup JCL for programmatic seeding.
+    """
+    import os
+    import subprocess
+
+    from omf.runtime.database.provider import get_database_provider
+    from omf.runtime.sql.provision import (
+        discover_evidenced_seed_programs,
+        format_seed_instructions,
+        provision_schema,
+    )
+
+    base_dir = _base_dir_for_config(config_path)
+    source_path = Path(app_dir)
+    if not source_path.is_absolute():
+        source_path = (base_dir / source_path).resolve()
+    if not source_path.exists():
+        click.echo(f"Error: Application directory '{app_dir}' not found.", err=True)
+        raise SystemExit(1)
+    _require_single_application(source_path)
+    cfg = _load_config(config_path)
+    app_id = ConfigManager.resolve_application_id(cfg, source_root=source_path)
+    air = DiscoveryEngine(source_path, cfg, application_id=app_id).discover()
+    tables = getattr(air, "db2_tables", {}) or {}
+    db_path = _resolved_db_path(cfg, base_dir, source_root=source_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db = get_database_provider(cfg.database, base_dir=base_dir, db_path=db_path)
+
+    if tables:
+        applied, skipped = provision_schema(db, tables)
+        click.echo(f"Applied {len(applied)} table(s) into {db_path}")
+        for name in applied:
+            click.echo(f"  {name}")
+        if skipped:
+            click.echo(f"Skipped/compat: {len(skipped)}")
+            for item in skipped:
+                click.echo(f"  {item.get('statement')}: {item.get('reason')}")
+    else:
+        click.echo("No DB2 tables discovered; schema step skipped.")
+
+    seeds = discover_evidenced_seed_programs(source_path)
+    build_dir = ConfigManager.resolve_path(base_dir, cfg.paths.build)
+    built = []
+    if build_dir.is_dir():
+        for p in build_dir.iterdir():
+            name = p.name
+            if name.endswith(".so"):
+                built.append(name[:-3])
+            elif p.is_file() and os.access(p, os.X_OK):
+                built.append(name)
+    click.echo(format_seed_instructions(seeds, built=built))
+
+    if run_seed and seeds:
+        from omf.runtime.cics.host import CicsHost
+        from omf.runtime.datasets.manager import DatasetManager
+
+        cobc = shutil.which("cobc") or "cobc"
+        # BANKDATA CALL 'OMFSQL' talks TCP to CicsHost (same path as online). Start an
+        # ephemeral listener on an ephemeral port so seed works without a prior `omf serve`.
+        seed_host = CicsHost(
+            air,
+            DatasetManager(db),
+            host="127.0.0.1",
+            port=0,
+            build_dir=build_dir,
+            base_dir=base_dir,
+            config=cfg,
+        )
+        try:
+            bound_port = seed_host.start()
+            click.echo(f"Seed CICS host listening on 127.0.0.1:{bound_port}")
+            for s in seeds:
+                pgm = s["program"]
+                parm = s["parm"]
+                mod = build_dir / f"{pgm}.so"
+                dylib = build_dir / f"{pgm}.dylib"
+                exe = build_dir / pgm
+                if not mod.is_file() and not dylib.is_file() and not exe.is_file():
+                    click.echo(f"Skip seed {pgm}: not built under {build_dir}")
+                    continue
+                env = os.environ.copy()
+                env["OMF_CICS_PORT"] = str(bound_port)
+                lib_path = str(build_dir.resolve())
+                for key in ("COB_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"):
+                    prev = env.get(key, "")
+                    env[key] = lib_path if not prev else f"{lib_path}{os.pathsep}{prev}"
+                # IBM batch PARM is a halfword length + text. Direct cobcrun argv does not
+                # populate PROCEDURE DIVISION USING PARM-BUFFER, so use a tiny trampoline.
+                safe_parm = parm.replace("'", "''")
+                tramp_src = build_dir / f"_OMF_SEED_{pgm}.cbl"
+                tramp_bin = build_dir / f"_OMF_SEED_{pgm}"
+                tramp_src.write_text(
+                    "       IDENTIFICATION DIVISION.\n"
+                    f"       PROGRAM-ID. OMFSEED{pgm[:4]}.\n"
+                    "       DATA DIVISION.\n"
+                    "       WORKING-STORAGE SECTION.\n"
+                    "       01  PARM-BUFFER.\n"
+                    "           05 PARM-LENGTH PIC 9(4) BINARY.\n"
+                    "           05 PARM        PIC X(256).\n"
+                    "       PROCEDURE DIVISION.\n"
+                    f"           MOVE '{safe_parm}' TO PARM\n"
+                    f"           MOVE {len(parm)} TO PARM-LENGTH\n"
+                    f"           CALL '{pgm}' USING PARM-BUFFER\n"
+                    "           MOVE RETURN-CODE TO RETURN-CODE\n"
+                    "           STOP RUN.\n",
+                    encoding="utf-8",
+                )
+                compile_cmd = [
+                    cobc,
+                    "-x",
+                    "-free",
+                    f"-L{build_dir}",
+                    f"-I{build_dir}",
+                    str(tramp_src),
+                    "-o",
+                    str(tramp_bin),
+                ]
+                click.echo(f"Building seed trampoline for {pgm} PARM('{parm}')")
+                cres = subprocess.run(compile_cmd, capture_output=True, cwd=str(build_dir), env=env)
+                if cres.returncode != 0:
+                    click.echo(cres.stderr.decode("latin-1", errors="replace").rstrip(), err=True)
+                    raise SystemExit(cres.returncode)
+                cmd = [str(tramp_bin)]
+                click.echo(f"Running evidenced seed: {' '.join(cmd)} (cwd={build_dir})")
+                res = subprocess.run(cmd, capture_output=True, cwd=str(build_dir), env=env)
+                out = res.stdout.decode("latin-1", errors="replace")
+                err = res.stderr.decode("latin-1", errors="replace")
+                if out.strip():
+                    click.echo(out.rstrip())
+                if err.strip():
+                    click.echo(err.rstrip(), err=True)
+                click.echo(f"  {pgm} exit={res.returncode}")
+                if res.returncode != 0:
+                    # BANKDATA signals hard failure with RETURN-CODE 12. GnuCOBOL
+                    # often exits 114 after a successful GOBACK from a dynamically
+                    # CALLed module even when seeding completed.
+                    if res.returncode == 12:
+                        raise SystemExit(res.returncode)
+                    click.echo(
+                        f"Warning: {pgm} exited {res.returncode} "
+                        f"(continuing; BANKDATA hard-fails with 12)",
+                        err=True,
+                    )
+        finally:
+            seed_host.stop()
 
 
 @db_group.command("reset")

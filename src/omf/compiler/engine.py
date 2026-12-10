@@ -179,9 +179,21 @@ class BuildEngine:
                 except Exception:
                     continue
 
-            # 3. Generate symbolic map copybooks from BMS definitions
+            # 3. Generate symbolic map copybooks from BMS definitions.
+            #    Do not overwrite a staged application symbolic copybook (e.g. *.data DSECT)
+            #    — layouts may differ from OMF-generated overlays (DSATTS +5 vs OMF +3).
             for mset in self.air.mapsets.values():
                 try:
+                    if getattr(mset, "symbolic_only", False):
+                        # Metadata came from the app symbolic itself; already staged above.
+                        continue
+                    stem = (mset.name or "").upper()
+                    already_staged = any(
+                        (gen_cpy_dir / f"{stem}{ext}").is_file()
+                        for ext in (".cpy", ".CPY", ".data", "")
+                    ) or any(gen_cpy_dir.glob(f"{stem}.*"))
+                    if already_staged:
+                        continue
                     sym_cpy = BmsParser.generate_symbolic_copybook(mset)
                     self._write_copybook_variants(gen_cpy_dir, mset.name, sym_cpy)
                 except Exception:
@@ -932,6 +944,26 @@ class BuildEngine:
                 try:
                     if not alt.exists():
                         shutil.copy2(dsntiac_out, alt)
+                except Exception:
+                    pass
+
+        # LE date/time CALL targets: GnuCOBOL resolves CALL 'CEEGMT' via a module
+        # named CEEGMT(.so/.dylib). Build shared modules from system_services.c
+        # plus a stub host exchange so MQ symbols in that file do not block linking.
+        le_stub = native_dir / "le_stub_host.c"
+        le_suffix = ".dylib" if sysname == "darwin" else ".so"
+        for le_name in ("CEEDAYS", "CEELOCT", "CEEGMT", "CEEDATM", "CEE3ABD", "MVSWAIT", "COBDATFT"):
+            le_out = target_build_dir / f"{le_name}{le_suffix}"
+            le_cmd = [cc, "-shared", "-fPIC", "-O2", str(sys_c), str(le_stub), "-o", str(le_out)]
+            try:
+                subprocess.run(le_cmd, check=True, capture_output=True)
+            except Exception:
+                continue
+            if sysname == "darwin":
+                alt = target_build_dir / f"{le_name}.so"
+                try:
+                    if not alt.exists():
+                        shutil.copy2(le_out, alt)
                 except Exception:
                     pass
 

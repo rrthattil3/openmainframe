@@ -43,6 +43,17 @@ class ScreenBuffer:
 
         # Attempt to parse symbolic map data (input or output layout) for named fields
         values_by_name = self._extract_symbolic_values(bms_map, raw_data)
+        symbolic_only = bool(getattr(bms_map, "symbolic_only", False))
+
+        # Diagnosability only — never invent BMS INITIAL / menu artwork.
+        if symbolic_only:
+            self.set_text(
+                0,
+                0,
+                "[SYMBOLIC-ONLY MAP: physical BMS literals not in repo]",
+                color="yellow",
+                is_protected=True,
+            )
 
         for field in bms_map.fields:
             # 1-based to 0-based (support both AIR model and legacy attribute names)
@@ -53,7 +64,13 @@ class ScreenBuffer:
             if column is None:
                 column = getattr(field, "col", 1)
 
-            r = (line - 1) if line and line > 0 else 0
+            # Symbolic-only: shift fields down one row so row 0 can hold the banner.
+            if symbolic_only:
+                r = line if line and line > 0 else 1
+                if r >= self.rows:
+                    r = self.rows - 1
+            else:
+                r = (line - 1) if line and line > 0 else 0
             c = (column - 1) if column and column > 0 else 0
 
             initial_value = getattr(field, "initial_text", None)
@@ -87,14 +104,24 @@ class ScreenBuffer:
                 val = " " * flen
 
             val = val.ljust(flen)[:flen]
-            self.set_text(r, c, val, color=color, is_protected=bool(is_prot))
+
+            value_col = c
+            if symbolic_only and field.name:
+                label = f"{field.name}="
+                self.set_text(r, 0, label[: min(len(label), self.cols)], color="cyan", is_protected=True)
+                value_col = min(len(label), self.cols - 1)
+                if value_col + flen > self.cols:
+                    flen = max(0, self.cols - value_col)
+                    val = val[:flen]
+
+            self.set_text(r, value_col, val, color=color, is_protected=bool(is_prot))
 
             if field.name and not bool(is_prot):
                 self.editable_fields.append(
                     {
                         "name": field.name,
                         "row": r,
-                        "col": c,
+                        "col": value_col,
                         "length": flen,
                         "value": val.strip(),
                     }
@@ -109,6 +136,41 @@ class ScreenBuffer:
             initial_value = getattr(field, "initial_value", None)
         return field.length or len(initial_value or "") or 0
 
+    def _field_data_offset(self, bms_map: BmsMap, field: BmsField) -> int:
+        """I/O data offset within a symbolic field block.
+
+        OMF overlays use 3; DSATTS FILLER X(2) use 5; CardDemo FILLER X(4) use 7.
+        """
+        for candidate in (
+            getattr(field, "data_offset", None),
+            getattr(bms_map, "data_offset", None),
+        ):
+            try:
+                n = int(candidate)
+            except (TypeError, ValueError):
+                continue
+            if n in (3, 5, 7):
+                return n
+        return 3
+
+    def _field_block_overhead(self, bms_map: BmsMap, field: BmsField) -> int:
+        """Bytes in a field block besides the data payload (block = overhead + length)."""
+        for candidate in (
+            getattr(field, "block_overhead", None),
+            getattr(bms_map, "block_overhead", None),
+        ):
+            try:
+                n = int(candidate)
+            except (TypeError, ValueError):
+                continue
+            if n in (5, 7):
+                return n
+        # Derive from data_offset when overhead was not set explicitly.
+        data_off = self._field_data_offset(bms_map, field)
+        if data_off == 7:
+            return 7
+        return 5
+
     def _extract_symbolic_values(self, bms_map: BmsMap, raw_data: bytes) -> Dict[str, str]:
         """Best-effort extraction of named field values from symbolic I/O map buffers."""
         result: Dict[str, str] = {}
@@ -118,19 +180,20 @@ class ScreenBuffer:
         if not named:
             return result
 
-        # Overlay-compatible BMS symbolic layout (v1.1 EF-3):
-        #   12-byte prefix + [L(2),A(1),I/O(n),C(1),H(1)] per named field = 5+n bytes.
-        # I and O occupy the same offset (prefix+3), so input/output buffers overlay.
+        # Symbolic layout: 12-byte prefix + [overhead+n] per named field.
+        # Data sits at data_offset within each block.
         offset = 12
         ok_overlay = offset <= len(raw_data)
         temp_overlay: Dict[str, str] = {}
         for f in named:
             flen = self._field_length(f)
-            block = 5 + flen
+            overhead = self._field_block_overhead(bms_map, f)
+            block = overhead + flen
+            data_off = self._field_data_offset(bms_map, f)
             if offset + block > len(raw_data):
                 ok_overlay = False
                 break
-            data = raw_data[offset + 3 : offset + 3 + flen]
+            data = raw_data[offset + data_off : offset + data_off + flen]
             temp_overlay[f.name] = data.decode("latin-1", errors="replace").replace("\x00", " ")
             offset += block
         if ok_overlay and temp_overlay:
@@ -150,7 +213,9 @@ class ScreenBuffer:
     def pack_input_buffer(self, bms_map: BmsMap, user_inputs: Dict[str, str], template: Optional[bytes] = None) -> bytes:
         """Packs user-entered field values into symbolic input-map buffer for RECEIVE MAP."""
         named = self._named_fields(bms_map)
-        total = 12 + sum(5 + self._field_length(f) for f in named)
+        total = 12 + sum(
+            self._field_block_overhead(bms_map, f) + self._field_length(f) for f in named
+        )
         if template and len(template) >= total:
             out = bytearray(template[:total])
         else:
@@ -164,7 +229,9 @@ class ScreenBuffer:
         offset = 12
         for f in named:
             flen = self._field_length(f)
-            block = 5 + flen
+            overhead = self._field_block_overhead(bms_map, f)
+            block = overhead + flen
+            data_off = self._field_data_offset(bms_map, f)
             if offset + block > len(out):
                 break
 
@@ -193,11 +260,17 @@ class ScreenBuffer:
             if not template:
                 out[offset + 2] = 0x00
 
-            out[offset + 3:offset + 3 + flen] = val_bytes
-            # C/H extended attrs: preserve template if present, else null
+            out[offset + data_off : offset + data_off + flen] = val_bytes
+            # Trailing extended attrs (after data for OMF +3). Preserve template when present.
             if not template:
-                out[offset + 3 + flen] = 0x00
-                out[offset + 4 + flen] = 0x00
+                if data_off == 3 and overhead >= 5:
+                    out[offset + 3 + flen] = 0x00
+                    out[offset + 4 + flen] = 0x00
+                elif data_off in (5, 7):
+                    # L(2)+A(1) already set; bytes 3..(data_off-1) are FILLER before I
+                    for i in range(3, data_off):
+                        if out[offset + i] == 0:
+                            out[offset + i] = 0x00
             offset += block
 
         return bytes(out)

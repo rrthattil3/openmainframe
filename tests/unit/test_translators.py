@@ -171,6 +171,131 @@ def test_sql_generated_lines_fit_fixed_format_col72():
     assert "CALL 'OMFSQL'" in transformed
 
 
+def test_sql_supports_more_than_eight_host_variables():
+    """Bank of Z CUSTOMER SELECT/INSERT need >8 hosts; ABI allows 32 slots."""
+    cols = ", ".join(f"C{i}" for i in range(1, 18))
+    into = ", ".join(f":HV{i}" for i in range(1, 18))
+    sql_src = f"""       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTSQL.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+           EXEC SQL INCLUDE SQLCA END-EXEC.
+       PROCEDURE DIVISION.
+           EXEC SQL
+               SELECT {cols}
+               INTO {into}
+               FROM CUSTOMER
+               WHERE C1 = :HV1 AND C2 = :HV2
+           END-EXEC.
+           GOBACK."""
+    transformed, report = SqlTranslator.translate(sql_src, source_file="TESTSQL.cbl")
+    assert "MOVE -904 TO SQLCODE" not in transformed
+    assert "CALL 'OMFSQL'" in transformed
+    assert "PIC X(1024)" in transformed
+    # WHERE hosts reused with INTO must bind as inputs (INQCUST pattern).
+    assert "OMFMETA in=2 out=" in transformed
+    assert "MOVE HV1 TO OMF-SQL-HOSTS(1:32)" in transformed
+    assert "MOVE HV2 TO OMF-SQL-HOSTS(33:32)" in transformed
+    # Returned INTO values are packed at slot 0 by SqlRuntime.pack_slots.
+    assert "MOVE OMF-SQL-HOSTS(1:32) TO HV1" in transformed
+    assert "MOVE OMF-SQL-HOSTS(33:32) TO HV2" in transformed
+    assert any(r.get("status") == "supported" for r in report)
+
+
+def test_sql_into_where_host_name_reuse_are_inputs():
+    """INQCUST reuses :HV in INTO and WHERE; WHERE keys must still bind as inputs."""
+    stmt = (
+        "SELECT CUSTOMER_EYECATCHER, CUSTOMER_SORTCODE, CUSTOMER_NUMBER "
+        "INTO :HV-CUSTOMER-EYECATCHER, :HV-CUSTOMER-SORTCODE, :HV-CUSTOMER-NUMBER "
+        "FROM CUSTOMER "
+        "WHERE CUSTOMER_SORTCODE = :HV-CUSTOMER-SORTCODE "
+        "AND CUSTOMER_NUMBER = :HV-CUSTOMER-NUMBER"
+    )
+    inputs, outputs, exec_text = SqlTranslator._split_host_roles(stmt)
+    assert inputs == ["HV-CUSTOMER-SORTCODE", "HV-CUSTOMER-NUMBER"]
+    assert outputs == [
+        "HV-CUSTOMER-EYECATCHER",
+        "HV-CUSTOMER-SORTCODE",
+        "HV-CUSTOMER-NUMBER",
+    ]
+    # INTO hosts stripped; only WHERE placeholders remain for SQLite bind.
+    assert exec_text.count("?") == 2
+    assert "WHERE CUSTOMER_SORTCODE = ?" in exec_text
+    assert "AND CUSTOMER_NUMBER = ?" in exec_text
+
+
+def test_sql_insert_values_hosts_remain_inputs():
+    """INSERT INTO <table> must not treat table INTO as host INTO (BANKDATA seed)."""
+    stmt = (
+        "INSERT INTO CONTROL (CONTROL_NAME, CONTROL_VALUE_NUM, CONTROL_VALUE_STR) "
+        "VALUES (:HV-CONTROL-NAME, :HV-CONTROL-VALUE-NUM, :HV-CONTROL-VALUE-STR)"
+    )
+    inputs, outputs, exec_text = SqlTranslator._split_host_roles(stmt)
+    assert outputs == []
+    assert inputs == [
+        "HV-CONTROL-NAME",
+        "HV-CONTROL-VALUE-NUM",
+        "HV-CONTROL-VALUE-STR",
+    ]
+    assert exec_text.count("?") == 3
+    assert "VALUES" in exec_text.upper()
+
+
+def test_cics_run_transid_and_fetch_any_emit_omfcics():
+    src = """       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTRUN.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-TRANS PIC X(4).
+       01  WS-CHAN PIC X(16).
+       01  WS-CHILD PIC X(16).
+       01  WS-FETCH-TKN PIC X(16).
+       01  WS-FETCH-CHAN PIC X(16).
+       01  WS-COMP PIC S9(8) COMP.
+       01  WS-ABCODE PIC X(4).
+       01  WS-RESP PIC S9(8) COMP.
+       01  WS-RESP2 PIC S9(8) COMP.
+       LINKAGE SECTION.
+       01  DFHCOMMAREA PIC X(1).
+       PROCEDURE DIVISION.
+           EXEC CICS RUN TRANSID(WS-TRANS)
+                CHANNEL(WS-CHAN)
+                CHILD(WS-CHILD)
+                RESP(WS-RESP)
+                RESP2(WS-RESP2)
+           END-EXEC.
+           EXEC CICS FETCH ANY(WS-FETCH-TKN)
+                CHANNEL(WS-FETCH-CHAN)
+                NOSUSPEND
+                COMPSTATUS(WS-COMP)
+                ABCODE(WS-ABCODE)
+                RESP(WS-RESP)
+                RESP2(WS-RESP2)
+           END-EXEC.
+           GOBACK."""
+    out, reports = CicsTranslator.translate_reported(src)
+    assert 'MOVE "RUN_TRANSID" TO OMF-CICS-CMD' in out
+    assert 'MOVE "RUN_END" TO OMF-CICS-CMD' in out
+    assert "CALL WS-CHILD USING DFHEIBLK" in out
+    assert 'MOVE "FETCH_ANY" TO OMF-CICS-CMD' in out
+    assert "MOVE 276 TO WS-COMP" in out
+    assert not any(
+        r.get("status") == "unsupported" and "RUN" in (r.get("statement") or "")
+        for r in reports
+    )
+
+
+def test_cics_dfhresp_notfinished_maps_to_123():
+    src = """       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTNF.
+       PROCEDURE DIVISION.
+           IF WS-RESP = DFHRESP(NOTFINISHED) CONTINUE.
+           GOBACK."""
+    out = CicsTranslator.translate(src)
+    assert "DFHRESP(NOTFINISHED)" not in out
+    assert "= 123" in out
+
+
 def test_sql_declarative_comment_wraps_fixed_format_col72():
     sql_src = """       IDENTIFICATION DIVISION.
        PROGRAM-ID. TESTSQL.
@@ -217,3 +342,56 @@ def test_cics_deep_indent_generated_lines_fit_fixed_format_col72():
     assert "CALL 'OMFCICS'" in out
     assert "OMF-CICS-CMD" in out
 
+
+def test_cics_return_without_commarea_uses_zero_length():
+    src = """       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTRET.
+       PROCEDURE DIVISION.
+           EXEC CICS RETURN
+                TRANSID('OMEN')
+                IMMEDIATE
+           END-EXEC.
+           GOBACK."""
+    out = CicsTranslator.translate(src)
+    assert "MOVE \"RETURN\" TO OMF-CICS-CMD" in out
+    assert "MOVE 0 TO OMF-CICS-LEN" in out
+    assert "LENGTH OF OMF-CICS-DUMMY-BUF" not in out.split("GOBACK")[0]
+
+
+def test_cics_return_with_commarea_uses_commarea_length():
+    src = """       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTRET.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COMM PIC X(10).
+       PROCEDURE DIVISION.
+           EXEC CICS RETURN
+                TRANSID('OMEN')
+                COMMAREA(WS-COMM)
+           END-EXEC.
+           GOBACK."""
+    out = CicsTranslator.translate(src)
+    assert "MOVE \"RETURN\" TO OMF-CICS-CMD" in out
+    assert "MOVE LENGTH OF WS-COMM TO OMF-CICS-LEN" in out
+
+
+def test_cics_xctl_without_commarea_uses_zero_length():
+    src = """       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTXCTL.
+       PROCEDURE DIVISION.
+           EXEC CICS XCTL PROGRAM('PROG2') END-EXEC.
+           GOBACK."""
+    out = CicsTranslator.translate(src)
+    assert "MOVE \"XCTL\" TO OMF-CICS-CMD" in out
+    assert "MOVE 0 TO OMF-CICS-LEN" in out
+
+
+def test_cics_link_without_commarea_uses_zero_length():
+    src = """       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTLNK.
+       PROCEDURE DIVISION.
+           EXEC CICS LINK PROGRAM('PROG2') END-EXEC.
+           GOBACK."""
+    out = CicsTranslator.translate(src)
+    assert "MOVE \"LINK\" TO OMF-CICS-CMD" in out
+    assert "MOVE 0 TO OMF-CICS-LEN" in out

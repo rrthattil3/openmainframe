@@ -118,3 +118,44 @@ def test_encoding_profile_helpers():
     assert decode_record(b"ABC", "ascii") == b"ABC"
     # 123 packed, positive sign C
     assert unpack_comp3(bytes([0x12, 0x3C])) == 123
+
+
+def test_cics_run_transid_fetch_any_queue(tmp_path):
+    """Sync child model: RUN resolves program, RUN_END enqueues, FETCH_ANY drains."""
+    from omf.model.air import AIRModel, CicsTransaction
+    from omf.runtime.cics.host import CicsHost
+    from omf.runtime.datasets.manager import DatasetManager
+
+    build = tmp_path / "build"
+    build.mkdir()
+    # Minimal loadable stub so _prepare_program_transfer finds a module.
+    (build / "CRDTAGY1.so").write_bytes(b"\x00")
+    air = AIRModel(
+        schema_version="1.0",
+        application_id="test",
+        source_root=str(tmp_path),
+        transactions={"OCR1": CicsTransaction(trans_id="OCR1", program_name="CRDTAGY1")},
+    )
+    db = SQLiteProvider(tmp_path / "run.sqlite")
+    host = CicsHost(air, DatasetManager(db), build_dir=build, base_dir=tmp_path)
+    sid = "t1"
+    resp, resp2, ret_len, out, _ = host.process_command(
+        "RUN_TRANSID", "OCR1", "CIPCREDCHANN", 0, 16, b"", b"", session_id=sid
+    )
+    assert resp == 0 and resp2 == 0
+    assert out.decode("latin-1").rstrip() == "CRDTAGY1"
+    resp, resp2, ret_len, out, _ = host.process_command(
+        "RUN_END", "OCR1", "CIPCREDCHANN", 0, 16, b"", b"", session_id=sid
+    )
+    assert resp == 0
+    token = out.decode("latin-1")
+    assert token.startswith("C") and len(token) == 16
+    resp, resp2, ret_len, out, out_key = host.process_command(
+        "FETCH_ANY", "", "", 0, 16, b"", b"", session_id=sid
+    )
+    assert resp == 0 and out.decode("latin-1") == token
+    assert out_key.decode("latin-1").rstrip() == "CIPCREDCHANN"
+    resp, resp2, *_ = host.process_command(
+        "FETCH_ANY", "", "", 0, 16, b"", b"", session_id=sid
+    )
+    assert resp == 123 and resp2 == 52

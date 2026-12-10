@@ -168,6 +168,13 @@ class BmsField(BaseModel):
     attr_dark: bool = False
     color: Optional[str] = "DEFAULT"
     occurs: int = 1
+    # Offset of I/O data within each symbolic field block. OMF-generated
+    # overlays use 3 (L+A then I/O); DSATTS X(2) use 5; CardDemo-style
+    # L+F+FILLER(4)+I use 7.
+    data_offset: int = 3
+    # Bytes in the field block besides the data payload (block = overhead + length).
+    # OMF overlay and DSATTS X(2) use 5; CardDemo FILLER X(4) uses 7.
+    block_overhead: int = 5
 
 
 class BmsMap(BaseModel):
@@ -175,6 +182,12 @@ class BmsMap(BaseModel):
     lines: int = 24
     columns: int = 80
     fields: List[BmsField] = Field(default_factory=list)
+    # True when metadata was derived from a symbolic DSECT only (no physical BMS).
+    symbolic_only: bool = False
+    # Per-field I/O data offset within the symbolic buffer block (see BmsField.data_offset).
+    data_offset: int = 3
+    # Default block overhead for pack/extract (see BmsField.block_overhead).
+    block_overhead: int = 5
 
 
 class BmsMapSet(BaseModel):
@@ -182,6 +195,8 @@ class BmsMapSet(BaseModel):
     source_file: str
     maps: List[BmsMap] = Field(default_factory=list)
     generated_copybook: Optional[str] = None
+    # True when this mapset came from a symbolic copybook, not DFHMSD macros.
+    symbolic_only: bool = False
 
 
 class DatasetDefinition(BaseModel):

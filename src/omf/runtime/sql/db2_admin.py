@@ -42,7 +42,26 @@ def run_ikjeft01_db2_admin(
         results.append(_handle_bind(text, db2_backend=db2_backend))
     if target == "DSNTIAD":
         results.append(_handle_dsntiad(sysin or "", db, db2_backend=db2_backend))
-    elif target in {"DSNTIAUL", "DSNTEP2", "DSNTEP4"}:
+    elif target in {"DSNTEP2", "DSNTEP4"}:
+        # For sqlite-runtime, DSNTEP2/4 SYSIN is the same evidenced DDL/DML path as DSNTIAD.
+        # Non-sqlite backends remain explicit unsupported (no fabricated success).
+        if db2_backend == "sqlite-runtime":
+            res = _handle_dsntiad(sysin or "", db, db2_backend=db2_backend)
+            # Relabel stdout header for diagnostics
+            stdout = (res.stdout or "").replace("DSNTIAD compatibility", f"{target} compatibility (DSNTIAD-equivalent)")
+            results.append(
+                Db2AdminResult(cc=res.cc, stdout=stdout, stderr=res.stderr, not_run=list(res.not_run))
+            )
+        else:
+            results.append(
+                Db2AdminResult(
+                    cc=8,
+                    stdout=f"IKJEFT01 DB2 utility {target} detected.\n",
+                    stderr=f"UNSUPPORTED DB2 ADMIN UTILITY: {target} is not emulated in OMF {db2_backend} mode",
+                    not_run=[{"kind": "db2-admin", "statement": target, "reason": f"{target} not emulated"}],
+                )
+            )
+    elif target == "DSNTIAUL":
         results.append(
             Db2AdminResult(
                 cc=8,

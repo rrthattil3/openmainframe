@@ -375,16 +375,17 @@ void OMFSQL(char *op, char *stmt, unsigned char *sqlca, char *hosts) {
         /* SQLCA is typically 136 bytes in our copybook; send fixed 136 */
         hex_encode(sqlca, 136, hex_sqlca);
     }
-    char hex_hosts[768] = {0};
+    /* OMF-SQL-HOSTS is PIC X(1024) (32 slots x 32 bytes). */
+    char hex_hosts[2049] = {0};
     if (hosts) {
-        hex_encode((const unsigned char *)hosts, 256, hex_hosts);
+        hex_encode((const unsigned char *)hosts, 1024, hex_hosts);
     }
 
     char header[128];
     snprintf(header, sizeof(header), "OMFSQL|%s|", clean_op);
     send(sock, header, strlen(header), 0);
     if (hex_stmt) send(sock, hex_stmt, strlen(hex_stmt), 0);
-    send(sock, "|0|256|", 7, 0);
+    send(sock, "|0|1024|", 8, 0);
     send(sock, hex_hosts, strlen(hex_hosts), 0);
     send(sock, "|", 1, 0);
     send(sock, hex_sqlca, strlen(hex_sqlca), 0);
@@ -416,7 +417,7 @@ void OMFSQL(char *op, char *stmt, unsigned char *sqlca, char *hosts) {
         }
         token = strtok(NULL, "|"); /* hex hosts written back for INTO/FETCH */
         if (token && hosts && token[0]) {
-            hex_decode(token, (unsigned char *)hosts, 256);
+            hex_decode(token, (unsigned char *)hosts, 1024);
         }
     }
 }
@@ -424,10 +425,13 @@ void OMFSQL(char *op, char *stmt, unsigned char *sqlca, char *hosts) {
 /*
  * DL/I runtime bridge. Status is written into DIBSTAT (2 bytes). Unsupported
  * verbs return II from the host; this function does not invent blank success.
+ * Optional PCB index and WHERE key: CALL ... USING func, seg, buf, status, pcb, key
  */
-void OMFDLI(char *func, char *seg, unsigned char *buf, char *status) {
+void OMFDLI(char *func, char *seg, unsigned char *buf, char *status, short *pcb, char *key) {
     char clean_func[8] = {0};
     char clean_seg[16] = {0};
+    char key_hex[1024] = {0};
+    int pcb_n = 1;
     if (func) {
         strncpy(clean_func, func, 4);
         trim_trailing_spaces(clean_func, sizeof(clean_func));
@@ -436,12 +440,26 @@ void OMFDLI(char *func, char *seg, unsigned char *buf, char *status) {
         strncpy(clean_seg, seg, 8);
         trim_trailing_spaces(clean_seg, sizeof(clean_seg));
     }
+    if (pcb) {
+        /* COBOL COMP PIC S9(4) is typically big-endian 2-byte */
+        const unsigned char *p = (const unsigned char *)pcb;
+        pcb_n = (p[0] << 8) | p[1];
+        if (pcb_n <= 0) pcb_n = 1;
+    }
+    if (key) {
+        char clean_key[256] = {0};
+        strncpy(clean_key, key, sizeof(clean_key) - 1);
+        trim_trailing_spaces(clean_key, sizeof(clean_key));
+        if (clean_key[0]) {
+            hex_encode((unsigned char *)clean_key, strlen(clean_key), key_hex);
+        }
+    }
     char hex_buf[8192] = {0};
     if (buf) {
         hex_encode(buf, 256, hex_buf);
     }
-    char req[9000];
-    snprintf(req, sizeof(req), "OMFDLI|%s|%s|%s", clean_func, clean_seg, hex_buf);
+    char req[10000];
+    snprintf(req, sizeof(req), "OMFDLI|%s|%s|%s|%d|%s", clean_func, clean_seg, hex_buf, pcb_n, key_hex);
     char resp[9000] = {0};
     if (omf_host_exchange(req, resp, sizeof(resp)) != 0) {
         if (status) {

@@ -3,11 +3,13 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 from omf.config.schema import OMFConfig
 from omf.discovery.bms.parser import BmsParser
+from omf.discovery.cics_resources.crb import parse_crb_file
 from omf.discovery.cics_resources.parser import CsdParser
 from omf.discovery.cobol.scanner import CobolScanner
 from omf.discovery.datasets.parser import DatasetCatalogParser
@@ -121,7 +123,7 @@ class DiscoveryEngine:
             except Exception:
                 continue
 
-        # 2. Parse CICS resource definitions (CSD) first so we know transactions and mapsets
+        # 2. Parse CICS resource definitions (CSD + CRB YAML) first so we know transactions and mapsets
         for p in all_files:
             ext = p.suffix.lower()
             if ext == ".csd":
@@ -133,13 +135,68 @@ class DiscoveryEngine:
                 for tdq in tdqs:
                     air.cics_tdqueues[tdq.queue_name] = tdq
 
-        # 3. Parse BMS mapsets
+        for p in all_files:
+            ext = p.suffix.lower()
+            if ext not in (".yaml", ".yml"):
+                continue
+            # Evidenced CRB / CICS resource builder defs (name or content heuristic)
+            name_u = p.name.upper()
+            looks_crb = "CICS" in name_u or "RESOURCE" in name_u or "CRB" in name_u
+            if not looks_crb:
+                try:
+                    probe = p.read_text(encoding="utf-8", errors="ignore")[:4000]
+                except Exception:
+                    probe = ""
+                looks_crb = "resourceDefinitions" in probe or "transaction:" in probe
+            if not looks_crb:
+                continue
+            txs, cfiles, tdqs, msets = parse_crb_file(str(p))
+            for tx in txs:
+                if tx.trans_id not in air.transactions:
+                    air.transactions[tx.trans_id] = tx
+            for cf in cfiles:
+                if cf.file_name not in air.cics_files:
+                    air.cics_files[cf.file_name] = cf
+            for tdq in tdqs:
+                if tdq.queue_name not in air.cics_tdqueues:
+                    air.cics_tdqueues[tdq.queue_name] = tdq
+
+        # 3. Parse BMS mapsets (physical macros first; symbolic DSECTs only when no .bms)
         for p in all_files:
             ext = p.suffix.lower()
             if ext == ".bms":
                 mset = BmsParser.parse_file(str(p))
                 if mset:
                     air.mapsets[mset.name] = mset
+
+        for p in all_files:
+            ext = p.suffix.lower()
+            if ext not in (".data", ".cpy", ".copy", ".cpb", ".cobcopy"):
+                continue
+            try:
+                probe = p.read_text(encoding="latin-1", errors="ignore")
+            except Exception:
+                continue
+            if not BmsParser.looks_like_symbolic_map(probe):
+                continue
+            mset = BmsParser.parse_symbolic_copybook(str(p))
+            if not mset:
+                continue
+            # Physical .bms wins for POS/INITIAL/ATTRB, but companion symbolic DSECTs
+            # still supply I/O block geometry (data_offset / block_overhead) so the
+            # terminal packer matches the copybook the program was compiled against.
+            if mset.name in air.mapsets and not getattr(air.mapsets[mset.name], "symbolic_only", False):
+                self._merge_symbolic_io_geometry(air.mapsets[mset.name], mset)
+            elif mset.name not in air.mapsets:
+                air.mapsets[mset.name] = mset
+            # Also inventory as a BMS symbolic copybook when not already present.
+            cname = p.stem.upper()
+            if cname not in air.copybooks:
+                air.copybooks[cname] = Copybook(
+                    name=cname,
+                    source_file=str(p),
+                    category="bms_symbolic",
+                )
 
         # 4. Parse JCL jobs and procedures
         for p in all_files:
@@ -151,13 +208,60 @@ class DiscoveryEngine:
                 for pr in procs:
                     air.procs[pr.proc_name] = pr
 
-        # 5. Parse DB2 DDL files
+        # 5. Parse DB2 DDL / SQL / DCLGEN / JCL-embedded CREATE TABLE artifacts
         for p in all_files:
             ext = p.suffix.lower()
-            if ext == ".ddl":
+            tables = []
+            if ext in (".ddl", ".sql"):
                 tables = DdlParser.parse_file(str(p))
-                for t in tables:
+            elif ext in (".jcl", ".j2"):
+                # Evidenced CREATE TABLE in install/setup JCL or Jinja templates
+                upper_name = p.name.upper()
+                if any(tok in upper_name for tok in ("DB2", "CRETB", "DDL", "SQL")) or ext == ".j2":
+                    tables = DdlParser.parse_jcl_or_template(str(p))
+                else:
+                    # Still try a cheap scan — only keep results if CREATE TABLE present
+                    try:
+                        probe = p.read_text(encoding="latin-1", errors="ignore")
+                    except Exception:
+                        probe = ""
+                    if re.search(r"CREATE\s+TABLE\b", probe, re.IGNORECASE):
+                        tables = DdlParser.parse_jcl_or_template(str(p))
+            for t in tables:
+                existing = air.db2_tables.get(t.table_name)
+                if existing is None:
                     air.db2_tables[t.table_name] = t
+                else:
+                    # Merge: prefer richer column lists; append indexes
+                    if t.columns and (not existing.columns or len(t.columns) > len(existing.columns)):
+                        existing.columns = t.columns
+                        existing.schema_name = existing.schema_name or t.schema_name
+                        existing.source_ddl = existing.source_ddl or t.source_ddl
+                        if t.primary_keys:
+                            existing.primary_keys = t.primary_keys
+                    for idx in t.indexes:
+                        if idx not in existing.indexes:
+                            existing.indexes.append(idx)
+
+        # 5b. DCLGEN DECLARE TABLE from copybooks when CREATE artifacts are incomplete
+        for p in all_files:
+            ext = p.suffix.lower()
+            if ext not in (".cpy", ".copy", ".dcl", ".data"):
+                continue
+            try:
+                text = p.read_text(encoding="latin-1", errors="ignore")
+            except Exception:
+                continue
+            if "DECLARE" not in text.upper() or "TABLE" not in text.upper():
+                continue
+            for t in DdlParser.parse_dclgen_text(text, source=str(p)):
+                existing = air.db2_tables.get(t.table_name)
+                if existing is None:
+                    air.db2_tables[t.table_name] = t
+                elif not existing.columns and t.columns:
+                    existing.columns = t.columns
+                    existing.schema_name = existing.schema_name or t.schema_name
+                    existing.source_ddl = existing.source_ddl or t.source_ddl
 
         # 6. Parse IMS DBD and PSB files, including DBD/PSBGEN/PCB macros in .asm
         for p in all_files:
@@ -217,9 +321,22 @@ class DiscoveryEngine:
                 if not target:
                     continue
                 # Register commonly-adapted system/environment routines when referenced
-                if target in ("MVSWAIT", "COBDATFT", "CEEDAYS", "CEE3ABD", "CBLTDLI"):
+                if target in (
+                    "MVSWAIT",
+                    "COBDATFT",
+                    "CEEDAYS",
+                    "CEELOCT",
+                    "CEEGMT",
+                    "CEEDATM",
+                    "CEE3ABD",
+                    "CBLTDLI",
+                ):
                     if target not in air.external_routines:
-                        routine_type = "system_utility" if target in ("CEEDAYS", "CEE3ABD") else "assembler"
+                        routine_type = (
+                            "system_utility"
+                            if target in ("CEEDAYS", "CEELOCT", "CEEGMT", "CEEDATM", "CEE3ABD")
+                            else "assembler"
+                        )
                         if target == "CBLTDLI":
                             routine_type = "ims_dli"
                         air.external_routines[target] = ExternalRoutine(
@@ -231,7 +348,66 @@ class DiscoveryEngine:
                     if prog.program_id not in air.external_routines[target].called_by_programs:
                         air.external_routines[target].called_by_programs.append(prog.program_id)
 
+        # 10b. Optional: extract evidenced MQ queue name string literals from COBOL
+        # (still does not invent QMGR names).
+        for prog in air.programs.values():
+            if not prog.is_mq:
+                continue
+            try:
+                src = Path(prog.source_file).read_text(encoding="latin-1", errors="ignore")
+            except Exception:
+                continue
+            for m in re.finditer(
+                r"['\"]([A-Z0-9][A-Z0-9._\-]{2,47})['\"]",
+                src,
+                re.IGNORECASE,
+            ):
+                qname = m.group(1).upper()
+                # Heuristic: queue-like names contain a dot or QUEUE token
+                if "." not in qname and "QUEUE" not in qname:
+                    continue
+                if qname not in air.mq_queues:
+                    air.mq_queues[qname] = MqQueue(queue_name=qname, queue_type="QLOCAL")
+
         return air
+
+    @staticmethod
+    def _merge_symbolic_io_geometry(physical, symbolic) -> None:
+        """Copy data_offset/block_overhead from a companion symbolic DSECT onto physical maps.
+
+        Display metadata (POS/INITIAL/ATTRB) from DFHMDF is preserved. Only I/O packing
+        geometry is updated so RECEIVE MAP buffers match the staged app copybook.
+        """
+        if not physical or not symbolic:
+            return
+        sym_by_name = {m.name.upper(): m for m in (symbolic.maps or []) if getattr(m, "name", None)}
+        phys_maps = list(physical.maps or [])
+        for pmap in phys_maps:
+            smap = sym_by_name.get((pmap.name or "").upper())
+            if smap is None and len(sym_by_name) == 1 and len(phys_maps) == 1:
+                smap = next(iter(sym_by_name.values()))
+            if smap is None:
+                continue
+            pmap.data_offset = int(getattr(smap, "data_offset", 3) or 3)
+            pmap.block_overhead = int(getattr(smap, "block_overhead", 5) or 5)
+            sym_fields = {
+                (f.name or "").upper(): f
+                for f in (smap.fields or [])
+                if getattr(f, "name", None)
+            }
+            for f in pmap.fields or []:
+                if not f.name:
+                    continue
+                sf = sym_fields.get(f.name.upper())
+                if sf is None:
+                    # Apply map-level defaults to named fields even without a 1:1 match
+                    f.data_offset = pmap.data_offset
+                    f.block_overhead = pmap.block_overhead
+                    continue
+                f.data_offset = int(getattr(sf, "data_offset", pmap.data_offset) or pmap.data_offset)
+                f.block_overhead = int(
+                    getattr(sf, "block_overhead", pmap.block_overhead) or pmap.block_overhead
+                )
 
     @staticmethod
     def _classify_file(path: Path) -> str:
@@ -260,6 +436,10 @@ class DiscoveryEngine:
             return "assembler"
         if ext in (".ps", ".dat", ".txt"):
             return "data"
+        if ext == ".data":
+            return "data"
+        if ext == ".sql":
+            return "sql"
         if ext == ".ctl":
             return "control_cards"
         return "other"

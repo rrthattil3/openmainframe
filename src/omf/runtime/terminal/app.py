@@ -35,8 +35,11 @@ class Terminal3270Display(Static):
         self.screen_buf = screen_buf
 
     def update_screen(self) -> None:
+        # Plain 24x80 text — do not wrap in markdown fences (Textual would show ``` literally).
         text = self.screen_buf.render_text()
-        self.update(f"```\n{text}\n```")
+        # Escape Textual markup so map content like [ or ] is not interpreted.
+        safe = text.replace("[", "\\[")
+        self.update(safe)
 
 
 class CicsTerminalClient:

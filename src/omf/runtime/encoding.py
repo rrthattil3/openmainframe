@@ -48,3 +48,24 @@ def unpack_comp3(data: bytes) -> int:
     if sign == 0x0D:
         number = -number
     return number
+
+
+def pack_comp3(value: int, length: int) -> bytes:
+    """Pack a signed integer into a COMP-3 (packed decimal) field of ``length`` bytes."""
+    if length <= 0:
+        return b""
+    negative = value < 0
+    digits = f"{abs(int(value))}"
+    # length bytes hold (2*length - 1) digits + 1 sign nibble
+    max_digits = 2 * length - 1
+    if len(digits) > max_digits:
+        digits = digits[-max_digits:]
+    digits = digits.zfill(max_digits)
+    out = bytearray(length)
+    di = 0
+    for i in range(length - 1):
+        out[i] = ((ord(digits[di]) - 48) << 4) | (ord(digits[di + 1]) - 48)
+        di += 2
+    sign = 0x0D if negative else 0x0C
+    out[length - 1] = ((ord(digits[di]) - 48) << 4) | sign
+    return bytes(out)
