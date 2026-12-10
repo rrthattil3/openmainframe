@@ -55,6 +55,7 @@ class CicsSessionState:
     ran_screens: List[str] = field(default_factory=list)
     ran_codes: List[str] = field(default_factory=list)
     ran_records: List[str] = field(default_factory=list)
+    uctranst: int = 0
 
 
 class CicsHost:
@@ -952,15 +953,165 @@ class CicsHost:
             self._sync_legacy_aliases(s)
             return (0, 0, len(out), out, b"")
 
-        # SYNCPOINT
+        # SYNCPOINT / ROLLBACK
         if "SYNCPOINT" in cmd_u:
             try:
-                self.dataset_manager.db.commit()
+                if "ROLLBACK" in cmd_u or cmd_u.endswith("RB"):
+                    self.dataset_manager.db.rollback()
+                else:
+                    self.dataset_manager.db.commit()
             except Exception:
                 pass
             s.last_resp, s.last_resp2 = 0, 0
             self._sync_legacy_aliases(s)
             return (0, 0, 0, b"", b"")
+
+        # IGNORE CONDITION - OMF RESP-mode runtime already returns RESP codes instead of abending.
+        if cmd_u == "IGNORE":
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # ABEND
+        if cmd_u == "ABEND":
+            s.last_abend = (arg1 or "ABEND").strip() or "ABEND"
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # DELAY
+        if cmd_u == "DELAY":
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # ASSIGN
+        if cmd_u == "ASSIGN":
+            field = (arg1 or "").upper().strip()
+            if field == "APPLID":
+                val = b"OMFAPP  "
+            elif field == "PROGRAM":
+                val = b"OMFPROG "
+            elif field == "USERID":
+                val = b"OMFUSER "
+            elif field == "SYSID":
+                val = b"OMFS"
+            elif field == "TRANSID":
+                val = (s.active_transaction or "").encode("latin-1", errors="ignore").ljust(4, b" ")[:4]
+            elif field == "STARTCODE":
+                val = b"TD"
+            elif field == "ABCODE":
+                val = (s.last_abend or "").encode("latin-1", errors="ignore").ljust(4, b" ")[:4]
+            elif field == "FACILITY":
+                val = b"OMFFAC  "
+            else:
+                self._note_not_run(s, "cics", f"ASSIGN {field}", "ASSIGN field not supported")
+                s.last_resp, s.last_resp2 = 16, 0
+                self._sync_legacy_aliases(s)
+                return (16, 0, 0, b"", b"")
+            if length and len(val) < length:
+                val = val.ljust(length, b" ")
+            if length:
+                val = val[:length]
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(val), val, b"")
+
+        # INQUIRE TERMINAL / SET TERMINAL
+        if cmd_u in ("INQ_TERMINAL", "SET_TERMINAL"):
+            if cmd_u == "SET_TERMINAL":
+                try:
+                    txt = (data or b"").decode("latin-1", errors="ignore").strip()
+                    s.uctranst = int(txt) if txt.lstrip("-+").isdigit() else getattr(s, "uctranst", 0)
+                except Exception:
+                    pass
+                s.last_resp, s.last_resp2 = 0, 0
+                self._sync_legacy_aliases(s)
+                return (0, 0, 0, b"", b"")
+            out = str(getattr(s, "uctranst", 0)).encode("latin-1")
+            if length:
+                out = out.rjust(length, b"0")[:length]
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(out), out, b"")
+
+        # SEND CONTROL
+        if cmd_u == "SEND_CONTROL":
+            s.last_sent_text = ""
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # DUMP / PUSH HANDLE / POP HANDLE
+        if cmd_u in ("DUMP", "PUSH_HANDLE", "POP_HANDLE"):
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # ENQ / DEQ
+        if cmd_u in ("ENQ", "DEQ"):
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # RETRIEVE
+        if cmd_u == "RETRIEVE":
+            s.last_resp, s.last_resp2 = 16, 0
+            self._note_not_run(s, "cics", "RETRIEVE", "no START data available")
+            self._sync_legacy_aliases(s)
+            return (16, 0, 0, b"", b"")
+
+        # READQ / DELETEQ (minimal TD/TS)
+        if cmd_u.startswith("READQ_"):
+            s.last_resp, s.last_resp2 = 20, 0
+            self._note_not_run(s, "cics", cmd_u, "queue read not available")
+            self._sync_legacy_aliases(s)
+            return (20, 0, 0, b"", b"")
+        if cmd_u.startswith("DELETEQ_"):
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # BIF DEEDIT
+        if cmd_u == "BIF_DEEDIT":
+            buf = data or b""
+            ln = length if length and length > 0 else len(buf)
+            raw = buf[:ln]
+            # Keep final zoned signed digit untouched if already valid zoned numeric.
+            trailing = b""
+            body = raw
+            if len(raw) >= 1:
+                last = raw[-1]
+                zone = (last >> 4) & 0xF
+                digit = last & 0xF
+                # signed zoned: zone A-F, digit 0-9
+                if zone in (0xA,0xB,0xC,0xD,0xE,0xF) and digit <= 9 and len(raw) > 1:
+                    trailing = bytes([last])
+                    body = raw[:-1]
+            digits = bytes(ch for ch in body if 48 <= ch <= 57)
+            # Also detect trailing '-' or CR as negative sign indicator (EBCDIC/ASCII CR).
+            neg = False
+            if body.endswith(b"-") or body.endswith(b"\r"):
+                neg = True
+                digits = bytes(ch for ch in body[:-1] if 48 <= ch <= 57)
+            width = max(0, ln - (1 if trailing else 0))
+            if trailing:
+                # preserve trailing zoned byte
+                out = digits.rjust(width, b"0") + trailing
+                if neg:
+                    # set negative zone (X'D') on last byte
+                    last = out[-1]
+                    out = out[:-1] + bytes([(0xD << 4) | (last & 0xF)])
+            else:
+                out = digits.rjust(ln, b"0")
+                if neg and len(out) > 0:
+                    # make last byte a signed zoned negative digit
+                    d = out[-1] - 48 if out[-1] >= 48 else 0
+                    out = out[:-1] + bytes([(0xD << 4) | (d & 0xF)])
+            out = out[:ln].ljust(ln, b"0")
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(out), out, b"")
 
         self._note_not_run(s, "cics", cmd_u or "UNKNOWN", "unknown CICS command")
         s.last_resp, s.last_resp2 = 16, 0

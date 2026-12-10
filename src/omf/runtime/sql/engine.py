@@ -79,6 +79,11 @@ class SqlRuntime:
         if op_u in ("ROLLBACK",):
             db.rollback()
             return 0, "00000", "", 0, hosts or b""
+        if op_u == "LOCK":
+            # SQLite has no LOCK TABLE; treat as accepted deterministic no-op.
+            return 0, "00000", "", 0, hosts or b""
+        if op_u == "CALL":
+            return self._exec_call(db, sql_text, hosts, in_count, out_count)
         if op_u == "UNSUPPORTED":
             return -904, "0A000", "UNSUPPORTED SQL OP", 0, hosts or b""
         if op_u == "DECLARE":
@@ -161,6 +166,38 @@ class SqlRuntime:
         entry["rows"] = []
         entry["pos"] = 0
         return 0, "00000", "", 0, b""
+
+    def _exec_call(
+        self,
+        db: Any,
+        sql_text: str,
+        hosts: bytes,
+        in_count: int,
+        out_count: int,
+    ) -> Tuple[int, str, str, int, bytes]:
+        """Execute a stored-procedure CALL via a registered Python/SQL routine.
+
+        Supported deterministic form: CALL name(:in..., :out...) where `name` is a
+        known routine implemented by OMF runtime (currently none app-specific) or
+        where a same-named executable module is not a DB concern. For unknown
+        procedures we return a clear non-success SQLCODE (-471) rather than
+        fabricating success.
+        """
+        m = re.search(r"\bCALL\s+([A-Z0-9_]+)", sql_text or "", re.IGNORECASE)
+        name = m.group(1).upper() if m else ""
+        # Allow runtime-registered procedures on db object.
+        registry = getattr(db, "procedures", None)
+        if isinstance(registry, dict) and name in registry:
+            fn = registry[name]
+            in_vals = _split_host_values(hosts, in_count) if in_count else []
+            try:
+                out_vals = fn(in_vals, out_count)
+            except Exception as exc:
+                return -471, "55001", str(exc)[:70], 0, hosts or b""
+            packed = _pack_host_values(out_vals or [], out_count)
+            return 0, "00000", "", 0, packed
+        # No registered procedure: explicit non-success.
+        return -471, "55001", f"PROC {name} NOT SUPPORTED"[:70], 0, hosts or b""
 
     def _exec_dml(
         self,

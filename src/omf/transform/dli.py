@@ -69,13 +69,16 @@ class DliTranslator:
             return "           MOVE 'II' TO DIBSTAT", "unsupported", "Empty EXEC DLI statement."
 
         verb = tokens[0].upper()
+        aliases = {"SCHEDULE": "SCHD", "TERMINATE": "TERM", "CHKPT": "CHKP"}
+        norm = aliases.get(verb, verb[:4] if len(verb) > 4 else verb)
         known = {"SCHD", "TERM", "CHKP", "GU", "GN", "GNP", "ISRT", "REPL", "DLET"}
-        if verb not in known:
+        if norm not in known and verb not in known:
             return (
                 "           MOVE 'II' TO DIBSTAT",
                 "unsupported",
                 f"EXEC DLI {verb} is outside the supported subset; DIBSTAT set to II.",
             )
+        verb = norm if norm in known else verb
 
         seg_m = re.search(r"\bSEGMENT\s*\(\s*([^\s\)]+)\s*\)", stmt, re.IGNORECASE)
         into_m = re.search(r"\b(?:INTO|FROM)\s*\(\s*([^\s\)]+)\s*\)", stmt, re.IGNORECASE)

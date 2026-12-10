@@ -103,6 +103,33 @@ class SqlTranslator:
                     exec_text = f"OPEN {cursor} FOR {info.get('sql')}"
                 return cls._emit_runtime_call(op, norm, dot, inputs=inputs, outputs=outputs, exec_text=exec_text)
 
+            # CALL stored procedure (deterministic dispatch)
+            if re.match(r"^CALL\b", norm_u):
+                reports.append(
+                    cls._report(
+                        source_file,
+                        line,
+                        norm,
+                        "supported",
+                        "CALL statement dispatched to OMF SQL runtime (stored-procedure call).",
+                    )
+                )
+                inputs, outputs, exec_text = cls._split_host_roles(norm)
+                return cls._emit_runtime_call("CALL", norm, dot, inputs=inputs, outputs=outputs, exec_text=exec_text)
+
+            # LOCK TABLE (deterministic no-op on SQLite; report explicit behavior)
+            if re.match(r"^LOCK\s+TABLE\b", norm_u):
+                reports.append(
+                    cls._report(
+                        source_file,
+                        line,
+                        norm,
+                        "supported",
+                        "LOCK TABLE accepted as a deterministic no-op under OMF SQLite runtime.",
+                    )
+                )
+                return cls._emit_runtime_call("LOCK", norm, dot)
+
             # DML / SELECT INTO (M1 subset target)
             if re.match(r"^(INSERT|UPDATE|DELETE|SELECT)\b", norm_u):
                 op = norm_u.split()[0]

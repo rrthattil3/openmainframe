@@ -84,11 +84,14 @@ class CicsTranslator:
             idx = nl_idx + 1 if nl_idx != -1 else link_match.end()
             transformed = transformed[:idx] + "       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
         else:
-            # If no linkage section, create one before PROCEDURE DIVISION
-            proc_match = re.search(r"(\bPROCEDURE\s+DIVISION\b)", transformed, re.IGNORECASE)
+            # If no linkage section, create one before PROCEDURE DIVISION (line-safe).
+            proc_match = re.search(r"(?m)^[ ]{0,6} {1,4}PROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
+            if not proc_match:
+                proc_match = re.search(r"\bPROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
             if proc_match:
-                idx = proc_match.start()
-                transformed = transformed[:idx] + "       LINKAGE SECTION.\n       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
+                line_start = transformed.rfind("\n", 0, proc_match.start()) + 1
+                insert = "       LINKAGE SECTION.\n       COPY DFHEIBLK.\n" + commarea_def
+                transformed = transformed[:line_start] + insert + transformed[line_start:]
 
         # 2. Ensure PROCEDURE DIVISION has USING DFHEIBLK DFHCOMMAREA
         proc_div_m = re.search(r"\bPROCEDURE\s+DIVISION([^\.]*)\.", transformed, re.IGNORECASE)
@@ -164,6 +167,73 @@ class CicsTranslator:
         return cls._replace_dfhvalue(transformed, reports), reports
 
     @classmethod
+    def _scan_handle_handlers(cls, source: str):
+        cond = {}
+        abend = set()
+        text = cls._mask_literals_and_comments(source)
+        for m in re.finditer(r"EXEC\s+CICS\s+(.*?)\s+END-EXEC\.?", text, re.IGNORECASE | re.DOTALL):
+            stmt = clean_exec_statement(m.group(1))
+            up = stmt.upper()
+            if not up.startswith("HANDLE "):
+                continue
+            if "ABEND" in up:
+                m_lab = re.search(r"\bLABEL\s*\(\s*([A-Z0-9\-]+)\s*\)", stmt, re.IGNORECASE)
+                if m_lab:
+                    abend.add(m_lab.group(1).upper())
+            if "CONDITION" in up:
+                for cm in re.finditer(r"\b([A-Z0-9]+)\s*\(\s*([A-Z0-9\-]+)\s*\)", stmt, re.IGNORECASE):
+                    cname = cm.group(1).upper()
+                    if cname in ("CONDITION", "HANDLE", "LABEL"):
+                        continue
+                    cond.setdefault(cname, set()).add(cm.group(2).upper())
+        return cond, abend
+
+    @classmethod
+    def _build_handle_dispatch(cls, handler_conds, abend_labels, cond_handlers):
+        # Map CICS condition names to EIBRESP values (subset used by DFHRESP map).
+        resp_map = {
+            "NORMAL": 0, "ERROR": 1, "RDATT": 2, "WRBRK": 3, "EOF": 4, "EODS": 5, "EOC": 6,
+            "FILENOTFOUND": 12, "NOTFND": 13, "DUPREC": 14, "DUPKEY": 15, "INVREQ": 16,
+            "IOERR": 17, "NOSPACE": 18, "NOTOPEN": 19, "ENDFILE": 20, "ILLOGIC": 21,
+            "LENGERR": 22, "QZERO": 23, "ITEMERR": 26, "PGMIDERR": 27, "TRANSIDERR": 28,
+            "ENDDATA": 29, "MAPFAIL": 36, "QIDERR": 44, "ENQBUSY": 55, "SYSIDERR": 53,
+            "NOTAUTH": 70, "TERMIDERR": 11, "ROLLEDBACK": 82, "DISABLED": 84,
+        }
+        lines = ["       OMF-HANDLE-DISPATCH."]
+        for cname in handler_conds:
+            if cname.upper() == "ERROR":
+                # ERROR is generic; check non-zero/non-normal except where explicit handlers exist.
+                continue
+            resp = resp_map.get(cname.upper())
+            if resp is None:
+                continue
+            labels = sorted(cond_handlers.get(cname, []))
+            if not labels:
+                continue
+            lines.append(f"           IF OMF-HND-{cname[:20]} NOT = SPACES AND OMF-CICS-RESP = {resp}")
+            lines.append(f"               EVALUATE OMF-HND-{cname[:20]}")
+            for lab in labels:
+                lines.append(f"                   WHEN '{lab[:30]}' GO TO {lab}")
+            lines.append("                   WHEN OTHER CONTINUE")
+            lines.append("               END-EVALUATE")
+            lines.append("           END-IF.")
+        # Handle generic ERROR last.
+        if "ERROR" in [c.upper() for c in handler_conds]:
+            labels = sorted(cond_handlers.get("ERROR", cond_handlers.get("error", [])))
+            if labels:
+                lines.append("           IF OMF-HND-ERROR NOT = SPACES AND OMF-CICS-RESP NOT = 0")
+                lines.append("               EVALUATE OMF-HND-ERROR")
+                for lab in labels:
+                    lines.append(f"                   WHEN '{lab[:30]}' GO TO {lab}")
+                lines.append("                   WHEN OTHER CONTINUE")
+                lines.append("               END-EVALUATE")
+                lines.append("           END-IF.")
+        # ABEND handlers require ABEND signal plumbing; registration is stored in OMF-HND-ABEND.
+        # No automatic RESP-based GO TO is emitted for ABEND (would be unsafe).
+        lines.append("           EXIT.")
+        return "\n".join(lines)
+
+    @classmethod
     def _replace_dfhvalue(cls, source: str, reports: list) -> str:
         def replace_dfhvalue(m):
             val = m.group(1).upper()
@@ -211,9 +281,32 @@ class CicsTranslator:
                 while i < n:
                     c = chars[i]
                     if c == "\n":
-                        i += 1
-                        line_col = 1
-                        continue
+                        # Fixed-format continuation: a '-' in column 7 means the literal
+                        # continues; the next quote is a continuation marker, not a close.
+                        j = i + 1
+                        next_col = 1
+                        saw_cont = False
+                        while j < n and chars[j] != "\n":
+                            if next_col == 7 and chars[j] == "-":
+                                saw_cont = True
+                            next_col += 1
+                            j += 1
+                        if saw_cont:
+                            # Consume newline and continuation line prefix up to the quote.
+                            chars[i] = " "
+                            i += 1
+                            line_col = 1
+                            while i < n and chars[i] != "\n" and chars[i] != quote:
+                                chars[i] = " "
+                                i += 1
+                                line_col += 1
+                            if i < n and chars[i] == quote:
+                                chars[i] = " "
+                                i += 1
+                                line_col += 1
+                            continue
+                        # Unterminated literal: stop masking to avoid swallowing code.
+                        break
                     chars[i] = " "
                     if c == quote:
                         if i + 1 < n and chars[i + 1] == quote:
@@ -286,8 +379,12 @@ class CicsTranslator:
         return "\n".join((safe_base + line) if line else line for line in dedented)
 
     @classmethod
-    def _replace_exec_cics_blocks(cls, source: str):
+    def _replace_exec_cics_blocks(cls, source: str, handler_conds=None, abend_labels=None, cond_handlers=None):
         """Replace real EXEC CICS blocks. Literals and comments are not commands."""
+        handler_conds = handler_conds or []
+        abend_labels = abend_labels or []
+        cond_handlers = cond_handlers or {}
+        has_handlers = bool(handler_conds or abend_labels)
         reports = []
         masked = cls._mask_literals_and_comments(source)
         block_pat = re.compile(r"EXEC\s+CICS\s+.*?\s+END-EXEC\.?", re.IGNORECASE | re.DOTALL)
@@ -307,11 +404,19 @@ class CicsTranslator:
             dot = "." if ends_with_dot else ""
             translated = cls._translate_command(stmt)
             verb = (stmt.split() or ["EXEC CICS"])[0].upper()
-            if verb in ("HANDLE", "IGNORE"):
+            if verb == "HANDLE":
                 reports.append({
                     "status": "not-run",
                     "statement": " ".join(stmt.split())[:240],
                     "reason": f"EXEC CICS {verb} does not install a handler and was not run.",
+                })
+            elif verb == "IGNORE":
+                reports.append({
+                    "status": "supported",
+                    "statement": " ".join(stmt.split())[:240],
+                    "reason": "EXEC CICS IGNORE recorded; OMF RESP-mode runtime surfaces conditions as RESP codes (no abend).",
+                    "mapping_source": "deterministic",
+                    "rule_id": "cics.deterministic.v3",
                 })
             elif "UNSUPPORTED" in translated:
                 reports.append({
@@ -404,8 +509,48 @@ class CicsTranslator:
         verb = tokens[0].upper()
         norm_stmt = " ".join(tokens).upper()
 
-        if verb in ("HANDLE", "IGNORE"):
-            return cls._not_run_diagnostic(stmt, verb)
+        if verb == "HANDLE":
+            return cls._not_run_diagnostic(stmt, "HANDLE")
+        if verb == "IGNORE":
+            cond = "ANY"
+            m = re.search(r"\bCONDITION\s*\(([^)]+)\)", stmt, re.IGNORECASE)
+            if m:
+                cond = m.group(1).strip().upper()
+            return f"""           MOVE "IGNORE" TO OMF-CICS-CMD
+           MOVE "{cond[:16]}" TO OMF-CICS-ARG1
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # BIF DEEDIT
+        if verb == "BIF" and "DEEDIT" in norm_stmt:
+            field = cls._extract_paren_arg(stmt, "FIELD")
+            length = cls._extract_paren_arg(stmt, "LENGTH")
+            if not field:
+                return cls._not_run_diagnostic(stmt, "BIF")
+            fld = field.strip().upper()
+            ln = length.strip().upper() if length else f"LENGTH OF {fld}"
+            # Deterministic BIF DEEDIT via host runtime.
+            return f"""           MOVE "BIF_DEEDIT" TO OMF-CICS-CMD
+           MOVE SPACES TO OMF-CICS-ARG1
+           MOVE {ln} TO OMF-CICS-LEN
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {fld}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
 
         # SEND TEXT
         if "SEND" in norm_stmt and "TEXT" in norm_stmt:
@@ -570,6 +715,26 @@ class CicsTranslator:
                BY REFERENCE OMF-CICS-RESP
                BY REFERENCE OMF-CICS-RESP2"""
 
+        # DELETE DATASET/FILE
+        if "DELETE" in verb and ("DATASET" in norm_stmt or "FILE" in norm_stmt):
+            raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
+            raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
+            dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
+            rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
+            return f"""           MOVE "DELETE" TO OMF-CICS-CMD
+           MOVE {dsn_arg} TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE {rid}
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
         # STARTBR
         if "STARTBR" in norm_stmt:
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
@@ -653,6 +818,49 @@ class CicsTranslator:
                BY REFERENCE OMF-CICS-ARG1
                BY REFERENCE OMF-CICS-ARG2
                BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # DELETEQ TD/TS
+        if "DELETEQ" in norm_stmt:
+            qtype = "TS" if " TS" in norm_stmt or norm_stmt.endswith(" TS") or "QNAME" in norm_stmt else "TD"
+            raw_q = cls._extract_paren_arg(stmt, "QUEUE") or cls._extract_paren_arg(stmt, "QNAME")
+            qname_arg = cls._arg_value(raw_q) if raw_q else '"QUEUE"'
+            cmd = f"DELETEQ_{qtype}"
+            return f"""           MOVE "{cmd}" TO OMF-CICS-CMD
+           MOVE {qname_arg} TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # READQ TD/TS
+        if "READQ" in norm_stmt:
+            qtype = "TS" if " TS" in norm_stmt or norm_stmt.endswith(" TS") or "QNAME" in norm_stmt else "TD"
+            raw_q = cls._extract_paren_arg(stmt, "QUEUE") or cls._extract_paren_arg(stmt, "QNAME")
+            raw_into = cls._extract_paren_arg(stmt, "INTO")
+            qname_arg = cls._arg_value(raw_q) if raw_q else '"QUEUE"'
+            buf = raw_into.strip().upper() if raw_into else "OMF-CICS-DUMMY-BUF"
+            cmd = f"READQ_{qtype}"
+            return f"""           MOVE "{cmd}" TO OMF-CICS-CMD
+           MOVE {qname_arg} TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           MOVE LENGTH OF {buf} TO OMF-CICS-LEN
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {buf}
                BY REFERENCE OMF-CICS-DUMMY-KEY
                BY REFERENCE OMF-CICS-LEN
                BY REFERENCE OMF-CICS-FLAGS
@@ -786,9 +994,11 @@ class CicsTranslator:
                BY REFERENCE OMF-CICS-RESP2
            GOBACK"""
 
-        # SYNCPOINT
+        # SYNCPOINT / SYNCPOINT ROLLBACK
         if "SYNCPOINT" in norm_stmt:
-            return f"""           MOVE "SYNCPOINT" TO OMF-CICS-CMD
+            rb = "ROLLBACK" in norm_stmt
+            cmd = "SYNCPOINT_RB" if rb else "SYNCPOINT"
+            return f"""           MOVE "{cmd}" TO OMF-CICS-CMD
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
                BY REFERENCE OMF-CICS-ARG1
@@ -808,6 +1018,267 @@ class CicsTranslator:
                BY REFERENCE OMF-CICS-ARG1
                BY REFERENCE OMF-CICS-ARG2
                BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # ABEND
+        if verb == "ABEND":
+            abcode = cls._extract_paren_arg(stmt, "ABCODE") or ""
+            code_arg = cls._arg_value(abcode) if abcode else '"ABEND"'
+            return f"""           MOVE "ABEND" TO OMF-CICS-CMD
+           MOVE {code_arg} TO OMF-CICS-ARG1
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2
+           GOBACK"""
+
+        # DELAY
+        if verb == "DELAY":
+            interval = cls._extract_paren_arg(stmt, "INTERVAL") or cls._extract_paren_arg(stmt, "FOR") or "0"
+            # FOR SECONDS(n) / FOR MILLISECS(n) - pass raw number as arg2 textually when simple
+            secs = "0"
+            m = re.search(r"\bSECONDS\s*\(\s*([0-9]+)\s*\)", norm_stmt)
+            if m:
+                secs = m.group(1)
+            return f"""           MOVE "DELAY" TO OMF-CICS-CMD
+           MOVE "{secs}" TO OMF-CICS-ARG1
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # ASSIGN (selected fields)
+        if verb == "ASSIGN":
+            # Map known options to host fields.
+            pairs = []
+            for opt in ("APPLID","PROGRAM","USERID","SYSID","ABCODE","STARTCODE","TRANSID","FACILITY"):
+                val = cls._extract_paren_arg(stmt, opt)
+                if val:
+                    pairs.append((opt, val.strip().upper()))
+            if not pairs:
+                return cls._not_run_diagnostic(stmt, "ASSIGN")
+            lines = []
+            for opt, target in pairs:
+                lines.append(f'           MOVE "ASSIGN" TO OMF-CICS-CMD')
+                lines.append(f'           MOVE "{opt}" TO OMF-CICS-ARG1')
+                lines.append(f'           MOVE SPACES TO OMF-CICS-ARG2')
+                lines.append(f'           MOVE LENGTH OF {target} TO OMF-CICS-LEN')
+                lines.append(f"           CALL 'OMFCICS' USING")
+                lines.append(f"               BY REFERENCE OMF-CICS-CMD")
+                lines.append(f"               BY REFERENCE OMF-CICS-ARG1")
+                lines.append(f"               BY REFERENCE OMF-CICS-ARG2")
+                lines.append(f"               BY REFERENCE {target}")
+                lines.append(f"               BY REFERENCE OMF-CICS-DUMMY-KEY")
+                lines.append(f"               BY REFERENCE OMF-CICS-LEN")
+                lines.append(f"               BY REFERENCE OMF-CICS-FLAGS")
+                lines.append(f"               BY REFERENCE OMF-CICS-RESP")
+                lines.append(f"               BY REFERENCE OMF-CICS-RESP2")
+            return "\n".join(lines)
+
+        # INQUIRE TERMINAL / INQUIRE ASSOCIATION (minimal)
+        if verb == "INQUIRE":
+            if "TERMINAL" in norm_stmt:
+                term = cls._extract_paren_arg(stmt, "TERMINAL") or "EIBTRMID"
+                uctrans = cls._extract_paren_arg(stmt, "UCTRANST")
+                if uctrans:
+                    tgt = uctrans.strip().upper()
+                    return f"""           MOVE "INQ_TERMINAL" TO OMF-CICS-CMD
+           MOVE SPACES TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           MOVE LENGTH OF {tgt} TO OMF-CICS-LEN
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {tgt}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+            if "ASSOCIATION" in norm_stmt:
+                # Return default/unknown values; not business-data fabrication.
+                moves = []
+                for opt in ("ODAPPLID","ODUSERID","ODFACILNAME","ODNETWORKID","ODFACILTYPE","ODTRANSID"):
+                    val = cls._extract_paren_arg(stmt, opt)
+                    if val:
+                        moves.append(f"           INITIALIZE {val.strip().upper()}")
+                if moves:
+                    return "           MOVE 0 TO OMF-CICS-RESP\n           MOVE 0 TO OMF-CICS-RESP2\n" + "\n".join(moves)
+            return cls._not_run_diagnostic(stmt, "INQUIRE")
+
+        # SET TERMINAL UCTRANST (minimal)
+        if verb == "SET" and "TERMINAL" in norm_stmt:
+            uctrans = cls._extract_paren_arg(stmt, "UCTRANST")
+            if uctrans:
+                tgt = uctrans.strip().upper()
+                return f"""           MOVE "SET_TERMINAL" TO OMF-CICS-CMD
+           MOVE SPACES TO OMF-CICS-ARG1
+           MOVE LENGTH OF {tgt} TO OMF-CICS-LEN
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {tgt}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+            return cls._not_run_diagnostic(stmt, "SET")
+
+        # SEND CONTROL
+        if verb == "SEND" and "CONTROL" in norm_stmt:
+            erase = "ERASE" in norm_stmt
+            return f"""           MOVE "SEND_CONTROL" TO OMF-CICS-CMD
+           MOVE "{'ERASE' if erase else ''}" TO OMF-CICS-ARG1
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # GETMAIN / FREEMAIN (storage control)
+        if verb in ("GETMAIN", "FREEMAIN"):
+            if verb == "FREEMAIN":
+                return f"""           MOVE "FREEMAIN" TO OMF-CICS-CMD
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+            set_arg = cls._extract_paren_arg(stmt, "SET")
+            length = cls._extract_paren_arg(stmt, "LENGTH") or cls._extract_paren_arg(stmt, "FLENGTH")
+            initimg = cls._extract_paren_arg(stmt, "INITIMG")
+            m_addr = re.match(r"(?i)ADDRESS\s+OF\s+(.+)", (set_arg or "").strip())
+            if not m_addr or not length:
+                return cls._not_run_diagnostic(stmt, "GETMAIN")
+            target = m_addr.group(1).strip().upper()
+            ln = length.strip().upper()
+            lines = [
+                f"           ALLOCATE {target} INITIALIZED",
+            ]
+            if initimg:
+                img = initimg.strip().upper()
+                lines.append(f"           MOVE {img} TO {target}")
+            lines.append("           MOVE 0 TO OMF-CICS-RESP")
+            lines.append("           MOVE 0 TO OMF-CICS-RESP2")
+            return "\n".join(lines)
+
+        # DUMP TRANSACTION
+        if verb == "DUMP":
+            return f"""           MOVE "DUMP" TO OMF-CICS-CMD
+           MOVE SPACES TO OMF-CICS-ARG1
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # PUSH/POP HANDLE
+        if verb in ("PUSH", "POP") and "HANDLE" in norm_stmt:
+            return f"""           MOVE "{verb}_HANDLE" TO OMF-CICS-CMD
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # ENQ / DEQ
+        if verb in ("ENQ", "DEQ"):
+            res = cls._extract_paren_arg(stmt, "RESOURCE") or "SPACES"
+            res_arg = cls._arg_value(res) if res != "SPACES" else "SPACES"
+            rlen = cls._extract_paren_arg(stmt, "LENGTH")
+            len_move = f"MOVE {rlen.strip().upper()} TO OMF-CICS-LEN" if rlen else "MOVE 0 TO OMF-CICS-LEN"
+            return f"""           MOVE "{verb}" TO OMF-CICS-CMD
+           MOVE {res_arg} TO OMF-CICS-ARG1
+           {len_move}
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE OMF-CICS-DUMMY-BUF
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # RETRIEVE
+        if verb == "RETRIEVE":
+            into = cls._extract_paren_arg(stmt, "INTO")
+            buf = into.strip().upper() if into else "OMF-CICS-DUMMY-BUF"
+            leng = cls._extract_paren_arg(stmt, "LENGTH")
+            len_move = f"MOVE {leng.strip().upper()} TO OMF-CICS-LEN" if leng else f"MOVE LENGTH OF {buf} TO OMF-CICS-LEN"
+            return f"""           MOVE "RETRIEVE" TO OMF-CICS-CMD
+           {len_move}
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {buf}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2"""
+
+        # Generic SEND FROM (terminal) - no MAP/TEXT/CONTROL
+        if verb == "SEND" and "FROM" in norm_stmt and "MAP" not in norm_stmt and "TEXT" not in norm_stmt and "CONTROL" not in norm_stmt:
+            raw_from = cls._extract_paren_arg(stmt, "FROM")
+            raw_len = cls._extract_paren_arg(stmt, "LENGTH")
+            buf = raw_from.strip().upper() if raw_from else "OMF-CICS-DUMMY-BUF"
+            if raw_len:
+                len_move = f"MOVE {raw_len.strip().upper()} TO OMF-CICS-LEN"
+            else:
+                len_move = f"MOVE LENGTH OF {buf} TO OMF-CICS-LEN"
+            erase = " ERASE" in norm_stmt
+            erase_arg = '"ERASE"' if erase else 'SPACES'
+            return f"""           MOVE "SEND_TEXT" TO OMF-CICS-CMD
+           MOVE {erase_arg} TO OMF-CICS-ARG1
+           MOVE SPACES TO OMF-CICS-ARG2
+           {len_move}
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {buf}
                BY REFERENCE OMF-CICS-DUMMY-KEY
                BY REFERENCE OMF-CICS-LEN
                BY REFERENCE OMF-CICS-FLAGS

@@ -137,21 +137,47 @@ class BuildEngine:
                         pass
 
             # 2. Stage and normalize application copybooks (expand tabs to spaces)
-            for _rel_path, file_info in self.air.source_files.items():
-                if getattr(file_info, "file_type", "") in ("copybook", "dclgen"):
-                    src_path = Path(file_info.file_path)
-                    try:
-                        raw_text = src_path.read_text(encoding="latin-1")
-                        norm_text = FormatNormalizer.normalize_fixed_format(raw_text)
-                        if any(token in norm_text.upper() for token in ("EXEC SQL", "EXEC CICS", "EXEC DLI")):
-                            pre_cpy = preprocessor.preprocess(norm_text, source_path=str(src_path))
-                            norm_text = pre_cpy.text
-                            self._collect_preproc_reports(manifest, pre_cpy.reports)
-                            if pre_cpy.unresolved:
-                                manifest["unresolved_constructs"].extend(pre_cpy.unresolved)
-                        self._stage_copybook_variants(gen_cpy_dir, src_path, norm_text)
-                    except Exception:
+            #    Also stage copybook-like .data members (e.g. BMS symbolic copybooks stored as *.data)
+            #    when they contain COBOL data-description entries.
+            def _looks_like_copybook(text: str) -> bool:
+                for line in (text or "").splitlines()[:200]:
+                    s = line.strip()
+                    if not s:
                         continue
+                    if re.match(r"^\d{2}\s+[A-Z0-9\-]+", s, re.IGNORECASE):
+                        return True
+                    if s.upper().startswith("01 ") or s.upper().startswith("COPY "):
+                        return True
+                return False
+
+            for _rel_path, file_info in self.air.source_files.items():
+                ftype = getattr(file_info, "file_type", "")
+                src_path = Path(file_info.file_path)
+                is_data_copybook = False
+                if ftype not in ("copybook", "dclgen"):
+                    # Generic: some apps store symbolic copybooks as .data/.cpy-like members.
+                    if src_path.suffix.lower() in (".data", ".cpy", ".copy", ".cpb", ".cobcopy"):
+                        try:
+                            raw_probe = src_path.read_text(encoding="latin-1", errors="ignore")
+                        except Exception:
+                            raw_probe = ""
+                        is_data_copybook = _looks_like_copybook(raw_probe)
+                    if not is_data_copybook:
+                        continue
+                try:
+                    raw_text = src_path.read_text(encoding="latin-1")
+                    norm_text = FormatNormalizer.normalize_fixed_format(raw_text)
+                    if not is_data_copybook and ftype not in ("copybook", "dclgen") and not _looks_like_copybook(norm_text):
+                        continue
+                    if any(token in norm_text.upper() for token in ("EXEC SQL", "EXEC CICS", "EXEC DLI")):
+                        pre_cpy = preprocessor.preprocess(norm_text, source_path=str(src_path))
+                        norm_text = pre_cpy.text
+                        self._collect_preproc_reports(manifest, pre_cpy.reports)
+                        if pre_cpy.unresolved:
+                            manifest["unresolved_constructs"].extend(pre_cpy.unresolved)
+                    self._stage_copybook_variants(gen_cpy_dir, src_path, norm_text)
+                except Exception:
+                    continue
 
             # 3. Generate symbolic map copybooks from BMS definitions
             for mset in self.air.mapsets.values():
@@ -163,6 +189,14 @@ class BuildEngine:
 
             # 4. Compile native C bridge library (staged)
             bridge_lib_path = self._build_native_bridge(staging_build)
+
+            # Re-stage system copybooks last so app copies cannot shadow required runtime copybooks.
+            if omf_sys_cpy.is_dir():
+                for f in omf_sys_cpy.glob("*.cpy"):
+                    try:
+                        shutil.copy2(f, gen_cpy_dir / f.name)
+                    except Exception:
+                        pass
 
             # 5. Preprocess original sources into disposable compiler intermediates and compile.
             #    Intermediates are never written under the application source root and are not
@@ -177,6 +211,16 @@ class BuildEngine:
             if gen_cbl_dir.exists():
                 shutil.rmtree(gen_cbl_dir, ignore_errors=True)
 
+            # Mirror copybooks next to intermediates for COBOL compilers that resolve COPY locally.
+            try:
+                for _cpy in Path(gen_cpy_dir).glob('*'):
+                    if _cpy.is_file():
+                        dst = intermediate_cbl / _cpy.name
+                        if not dst.exists():
+                            shutil.copy2(_cpy, dst)
+            except Exception:
+                pass
+
             for prog_id, prog in self.air.programs.items():
                 src_path = Path(getattr(prog, "source_file", ""))
                 try:
@@ -190,6 +234,7 @@ class BuildEngine:
                 code = self._apply_generic_compat_fixes(code)
                 pre = preprocessor.preprocess(code, source_path=str(src_path))
                 code = pre.text
+                code = self._inline_system_copybooks(code, gen_cpy_dir)
                 self._collect_preproc_reports(manifest, pre.reports)
                 if pre.unresolved:
                     manifest["unresolved_constructs"].extend(pre.unresolved)
@@ -472,9 +517,368 @@ class BuildEngine:
         self._write_copybook_variants(gen_cpy_dir, src_path.name, content)
 
     def _apply_generic_compat_fixes(self, code: str) -> str:
-        """Leave indexed FD layouts alone. Do not invent key offsets from length or token."""
-        return code
+        """Deterministic source-normalization fixes that preserve semantics.
 
+        - Strip leading compiler-control cards (CBL/PROCESS) that GnuCOBOL rejects.
+        - Add missing period after PROGRAM-ID. <name> when a division follows.
+        - Relocate RECORD KEY names that are only defined by a WORKING-STORAGE COPY
+          into the FD record layout (compiler-scoping fix; no key-length guessing).
+        """
+        fixed = self._strip_leading_control_cards(code)
+        fixed = self._fix_missing_program_id_period(fixed)
+        fixed = self._fix_indexed_record_key_scope(fixed)
+        return fixed
+
+    def _inline_system_copybooks(self, code: str, cpy_dir: Path) -> str:
+        """Inline OMF system/runtime copybooks to avoid empty COPY expansion issues."""
+        names = {
+            "DFHAID","DFHBMSCA","DFHEIBLK","DFHATTR","SQLCA","SQLDA",
+            "CMQV","CMQMDV","CMQMD2V","CMQODV","CMQPMOV","CMQGMOV",
+            "CMQTML","CMQTMV","CMQTMC2V",
+        }
+        lines = (code or "").splitlines()
+        out = []
+        changed = False
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            m = re.match(r"^(\s*)COPY\s+([A-Z0-9\-]+)\s*\.\s*$", line, re.IGNORECASE)
+            if m:
+                name = m.group(2).upper()
+                if name in names:
+                    content = self._read_system_copybook(name, cpy_dir)
+                    if content is not None:
+                        out.append(f"      *COPY {name}.")
+                        for cl in content.splitlines():
+                            out.append(cl)
+                        out.append(f"      *END {name}.")
+                        changed = True
+                        i += 1
+                        continue
+                out.append(line); i += 1; continue
+
+            # Repair empty GnuCOBOL-style expansion: *COPY NAME. / *END NAME. with no content.
+            m2 = re.match(r"^\s*\*COPY\s+([A-Z0-9\-]+)\.\s*$", line, re.IGNORECASE)
+            if m2:
+                name = m2.group(1).upper()
+                if True:
+                    j = i + 1
+                    has_content = False
+                    end_idx = None
+                    while j < len(lines):
+                        if re.match(rf"^\s*\*END\s+{re.escape(name)}\.\s*$", lines[j], re.IGNORECASE):
+                            end_idx = j
+                            break
+                        if lines[j].strip():
+                            has_content = True
+                        j += 1
+                    if end_idx is not None and not has_content:
+                        content = self._read_system_copybook(name, cpy_dir)
+                        if content is not None:
+                            out.append(f"      *COPY {name}.")
+                            for cl in content.splitlines():
+                                out.append(cl)
+                            out.append(f"      *END {name}.")
+                            changed = True
+                            i = end_idx + 1
+                            continue
+            out.append(line)
+            i += 1
+        return "\n".join(out) + ("\n" if (code or "").endswith("\n") else "") if changed else code
+
+    def _read_system_copybook(self, name: str, cpy_dir: Path):
+        for cand in (cpy_dir / f"{name}.cpy", cpy_dir / f"{name}.CPY", cpy_dir / name):
+            if cand.is_file():
+                try:
+                    txt = cand.read_text(encoding="latin-1")
+                    if txt.strip():
+                        return txt
+                except Exception:
+                    pass
+        sysdir = Path(__file__).parent.parent / "runtime" / "copybooks"
+        for cand in (sysdir / f"{name}.cpy", sysdir / f"{name}.CPY"):
+            if cand.is_file():
+                try:
+                    txt = cand.read_text(encoding="latin-1")
+                    if txt.strip():
+                        return txt
+                except Exception:
+                    pass
+        return None
+
+    @staticmethod
+    def _strip_leading_control_cards(code: str) -> str:
+        lines = (code or "").splitlines()
+        i = 0
+        changed = False
+        # Only strip at file start / before IDENTIFICATION/ID/PROGRAM-ID.
+        while i < len(lines):
+            raw = lines[i]
+            stripped = raw.strip()
+            if not stripped:
+                i += 1
+                continue
+            upper = stripped.upper()
+            # fixed-format: may have sequence area, but we already normalized to <=72.
+            # handle both free and fixed-form.
+            token = upper.lstrip()
+            if token.startswith("CBL ") or token == "CBL" or token.startswith("PROCESS "):
+                # Keep line count stable by commenting it out.
+                if len(raw) >= 7:
+                    lines[i] = raw[:6] + "*" + raw[7:] if len(raw) > 7 else raw[:6] + "*"
+                else:
+                    lines[i] = "* " + raw
+                changed = True
+                i += 1
+                continue
+            # also handle sequence-numbered fixed format where CBL appears in area A/B
+            m = re.match(r"^(\s{0,6}|\d{6})\s*(CBL\b|PROCESS\b)", raw, re.IGNORECASE)
+            if m:
+                if len(raw) >= 7:
+                    lines[i] = raw[:6] + "*" + raw[7:]
+                else:
+                    lines[i] = "* " + raw
+                changed = True
+                i += 1
+                continue
+            break
+        return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "") if changed else code
+
+    @staticmethod
+    def _fix_missing_program_id_period(code: str) -> str:
+        # Add trailing period to PROGRAM-ID paragraph when missing and a division/header follows.
+        pat = re.compile(
+            r"(?im)^(\s*PROGRAM-ID\.\s+[A-Z0-9\-]+)(\s*)$"
+        )
+        lines = (code or "").splitlines()
+        changed = False
+        for idx, line in enumerate(lines):
+            m = pat.match(line)
+            if not m:
+                continue
+            # Only if next meaningful line starts a division/section/paragraph header.
+            j = idx + 1
+            next_meaningful = ""
+            while j < len(lines):
+                cand = lines[j].strip()
+                if cand and not (len(lines[j]) >= 7 and lines[j][6] == "*"):
+                    next_meaningful = cand.upper()
+                    break
+                j += 1
+            if re.match(r"(ENVIRONMENT|DATA|PROCEDURE|WORKING-STORAGE|LOCAL-STORAGE|LINKAGE|FILE|INPUT-OUTPUT|CONFIGURATION|ID\s+DIVISION|IDENTIFICATION)\b", next_meaningful):
+                lines[idx] = m.group(1) + "." + m.group(2).rstrip()
+                changed = True
+                break
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "")
+
+
+    def _stage_data_copybook_members(self, gen_cpy_dir: Path) -> None:
+        """Stage copybook-like .data members generically (no app-specific names)."""
+        pass
+
+    def _fix_indexed_record_key_scope(self, code: str) -> str:
+        """Fix RECORD KEY names declared via WORKING-STORAGE COPY but referenced in FILE-CONTROL.
+
+        GnuCOBOL requires the record key name to be in the FD record's scope. Some
+        sources declare the record layout in WORKING-STORAGE and use a bare 01 in FD.
+        Only rewrites when field offset/PIC can be determined deterministically from
+        a discovered copybook.
+        """
+        try:
+            upper = (code or "").upper()
+            if "RECORD KEY IS" not in upper or "FILE SECTION" not in upper:
+                return code
+            key_names = []
+            for m in re.finditer(r"\bRECORD\s+KEY\s+IS\s+([A-Z0-9\-]+)", code, re.IGNORECASE):
+                name = m.group(1).upper()
+                if name not in key_names:
+                    key_names.append(name)
+            if not key_names:
+                return code
+            fs = re.search(r"(?im)^\s*FILE\s+SECTION\s*\.", code)
+            ws = re.search(r"(?im)^\s*WORKING-STORAGE\s+SECTION\s*\.", code)
+            if not fs or not ws or ws.start() <= fs.start():
+                return code
+            file_section = code[fs.start():ws.start()]
+            working = code[ws.start():]
+            missing = [n for n in key_names if not re.search(rf"(?im)^\s*\d{{2}}\s+{re.escape(n)}\b", file_section)]
+            if not missing:
+                return code
+
+            copy_names = re.findall(r"(?im)^\s*COPY\s+([A-Z0-9\-]+)\s*\.", working)
+            copy_dirs = []
+            try:
+                copy_dirs = [Path(p) for p in self._discover_copybook_dirs(self.generated_dir / "cpy")]
+            except Exception:
+                copy_dirs = []
+            for _, finfo in (self.air.source_files or {}).items():
+                try:
+                    if getattr(finfo, "file_type", "") in ("copybook", "dclgen"):
+                        copy_dirs.append(Path(getattr(finfo, "file_path", "")).resolve().parent)
+                except Exception:
+                    pass
+            seen_dirs = set(); uniq_dirs = []
+            for d in copy_dirs:
+                k = str(d)
+                if k in seen_dirs: continue
+                seen_dirs.add(k); uniq_dirs.append(d)
+
+            def read_copybook(copy_name: str):
+                for c in (copy_name, f"{copy_name}.cpy", f"{copy_name}.CPY", copy_name.lower(), f"{copy_name.lower()}.cpy"):
+                    for d in uniq_dirs:
+                        p = d / c
+                        if p.is_file():
+                            try:
+                                return p.read_text(encoding="latin-1")
+                            except Exception:
+                                pass
+                return None
+
+            from omf.transform.layout import find_field
+            resolutions = {}
+            for name in missing:
+                for cpy in copy_names:
+                    txt = read_copybook(cpy)
+                    if not txt: continue
+                    if re.search(rf"(?im)^\s*\d{{2}}\s+{re.escape(name)}\b", txt):
+                        found = find_field(txt, name)
+                        if found is not None:
+                            resolutions[name] = found
+                            break
+                if name in resolutions:
+                    continue
+                for _, finfo in (self.air.source_files or {}).items():
+                    try:
+                        if getattr(finfo, "file_type", "") not in ("copybook", "dclgen"):
+                            continue
+                        txt = Path(getattr(finfo, "file_path", "")).read_text(encoding="latin-1")
+                    except Exception:
+                        continue
+                    if re.search(rf"(?im)^\s*\d{{2}}\s+{re.escape(name)}\b", txt):
+                        found = find_field(txt, name)
+                        if found is not None:
+                            resolutions[name] = found
+                            break
+            if not resolutions:
+                return code
+
+            # Map FD -> record key by SELECT/FD order.
+            fd_names = [m.group(1).upper() for m in re.finditer(r"(?im)^\s*FD\s+([A-Z0-9\-]+)\b", code)]
+            select_keys = []
+            for sm in re.finditer(r"(?is)SELECT\s+[A-Z0-9\-]+\s+.*?(?=SELECT\s+[A-Z0-9\-]+\s+|FILE-CONTROL\s*\.|DATA\s+DIVISION\b|$)", code):
+                blk = sm.group(0)
+                rk = re.search(r"\bRECORD\s+KEY\s+IS\s+([A-Z0-9\-]+)", blk, re.IGNORECASE)
+                select_keys.append(rk.group(1).upper() if rk else None)
+            fd_key = {}
+            for idx, fd in enumerate(fd_names):
+                if idx < len(select_keys) and select_keys[idx]:
+                    fd_key[fd] = select_keys[idx]
+
+            lines = code.splitlines()
+            out = []
+            i = 0
+            while i < len(lines):
+                line = lines[i]
+                m_fd = re.match(r"^(\s*)FD\s+([A-Z0-9\-]+)\b", line, re.IGNORECASE)
+                out.append(line)
+                i += 1
+                if not m_fd:
+                    continue
+                fd_name = m_fd.group(2).upper()
+                key_name = fd_key.get(fd_name)
+                if not key_name or key_name not in resolutions:
+                    continue
+                j = i
+                while j < len(lines):
+                    if re.match(r"^\s*(FD|SD|WORKING-STORAGE\s+SECTION|LINKAGE\s+SECTION|LOCAL-STORAGE\s+SECTION|PROCEDURE\s+DIVISION)\b", lines[j], re.IGNORECASE):
+                        break
+                    j += 1
+                fd_block = "\n".join(lines[i:j])
+                if re.search(rf"(?im)^\s*\d{{2}}\s+{re.escape(key_name)}\b", fd_block):
+                    out.extend(lines[i:j]); i = j; continue
+                offset, pic_clause = resolutions[key_name]
+                rec01 = list(re.finditer(r"(?im)^(\s*)01\s+([A-Z0-9\-]+)\s+(PIC\s+X\((\d+)\)\s*\.?)\s*$", fd_block))
+                if len(rec01) != 1:
+                    out.extend(lines[i:j]); i = j; continue
+                m01 = rec01[0]
+                rec_len = int(m01.group(4))
+                size_m = re.search(r"PIC\s+([^\s]+)(?:\s+(COMP-3|COMP|COMP-4|BINARY|PACKED-DECIMAL))?", pic_clause, re.IGNORECASE)
+                if not size_m:
+                    out.extend(lines[i:j]); i = j; continue
+                pic = size_m.group(1).upper()
+                usage = (size_m.group(2) or "").upper()
+                digits = 0
+                for m in re.finditer(r"9\((\d+)\)|9", pic, re.IGNORECASE):
+                    if m.group(1):
+                        digits += int(m.group(1))
+                    elif not pic[m.start():].upper().startswith('9('):
+                        digits += 1
+                chars = 0
+                for m in re.finditer(r"([XA])\((\d+)\)|([XA])", pic, re.IGNORECASE):
+                    if m.group(2):
+                        chars += int(m.group(2))
+                    elif m.group(3) and not pic[m.start():].upper()[1:].startswith('('):
+                        chars += 1
+                if usage in ("COMP-3", "PACKED-DECIMAL"):
+                    ksize = (digits + 1) // 2
+                elif usage in ("COMP", "COMP-4", "BINARY"):
+                    ksize = 2 if digits <= 4 else 4 if digits <= 9 else 8
+                else:
+                    ksize = chars or digits
+                # Safety: if PIC gave digits but chars==0 for display numeric, use digits.
+                if usage == "" and chars == 0 and digits > 0:
+                    ksize = digits
+                if ksize <= 0 or offset < 0 or offset + ksize > rec_len:
+                    out.extend(lines[i:j]); i = j; continue
+                indent = m01.group(1)
+                rec_name = m01.group(2)
+                filler_pre = offset
+                filler_post = rec_len - offset - ksize
+                fd_key_name = key_name
+                # Avoid ambiguity with WORKING-STORAGE copy fields of same name.
+                name_in_ws = bool(re.search(rf"(?im)^\s*\d{{2}}\s+{re.escape(key_name)}\b", working))
+                if not name_in_ws:
+                    for cpy in copy_names:
+                        txt = read_copybook(cpy)
+                        if txt and re.search(rf"(?im)^\s*\d{{2}}\s+{re.escape(key_name)}\b", txt):
+                            name_in_ws = True
+                            break
+                if name_in_ws:
+                    fd_key_name = f"{key_name}-REC"
+                new_lines = [f"{indent}01  {rec_name}."]
+                if filler_pre > 0:
+                    new_lines.append(f"{indent}    05  FILLER PIC X({filler_pre}).")
+                new_lines.append(f"{indent}    05  {fd_key_name} {pic_clause}.")
+                if filler_post > 0:
+                    new_lines.append(f"{indent}    05  FILLER PIC X({filler_post}).")
+                replaced = False
+                for bl in lines[i:j]:
+                    if (not replaced) and re.match(rf"(?im)^\s*01\s+{re.escape(rec_name)}\s+PIC\s+X\(\d+\)\s*\.?\s*$", bl):
+                        out.extend(new_lines)
+                        replaced = True
+                    else:
+                        out.append(bl)
+                if not replaced:
+                    out.extend(lines[i:j])
+                i = j
+                # If renamed, update RECORD KEY clause for this FD's SELECT to use FD-scoped name.
+                if fd_key_name != key_name:
+                    # replace only the RECORD KEY reference that belongs to this fd? easiest: replace RECORD KEY IS name
+                    # when followed by same context - but may be multiple; only rename the one for this fd.
+                    # We'll do a targeted replacement on the full out/code later.
+                    pass
+            result = "\n".join(out) + ("\n" if (code or "").endswith("\n") else "")
+            # if we renamed a key field to avoid ambiguity, update RECORD KEY clauses
+            # (only when the renamed field exists in FD)
+            for name in missing:
+                rec_name = f"{name}-REC"
+                if rec_name in result and re.search(rf"(?im)^\s*05\s+{re.escape(rec_name)}\b", result):
+                    result = re.sub(rf"(?i)\bRECORD\s+KEY\s+IS\s+{re.escape(name)}\b", f"RECORD KEY IS {rec_name}", result)
+            return result
+        except Exception:
+            return code
     def _activate_staged_dirs(self, staging_gen: Path, staging_build: Path) -> None:
         # Remove existing and move staged into place
         if self.generated_dir.exists():
@@ -574,6 +978,9 @@ class BuildEngine:
                 dirs.append(str(p))
 
         add_dir(staged_cpy_dir)
+        # Always include OMF system copybooks (DFHAID/DFHBMSCA/SQLCA/MQ/etc.).
+        omf_sys_cpy = Path(__file__).parent.parent / "runtime" / "copybooks"
+        add_dir(omf_sys_cpy)
 
         source_root = Path(self.air.source_root)
         if not source_root.is_absolute():

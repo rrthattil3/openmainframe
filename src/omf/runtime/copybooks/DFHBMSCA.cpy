@@ -36,3 +36,7 @@
            02  DFHNEUTR   PIC X VALUE X'07'.
            02  DFHWHITE   PIC X VALUE X'07'.
            02  DFHSA      PIC X VALUE X'28'.
+      *  Extended/common attribute aliases (3270 attribute byte encoding).
+           02  DFHUNINT   PIC X VALUE X'48'.
+           02  DFHUNIMD   PIC X VALUE X'41'.
+           02  DFHDFHI    PIC X VALUE X'08'.
