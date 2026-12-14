@@ -283,3 +283,42 @@ def test_carddemo_physical_bms_merges_cosgn_geometry(tmp_path: Path):
     vals = sb._extract_symbolic_values(m, packed)
     assert vals["USERID"].strip() == "ADMIN001"
     assert vals["PASSWD"].strip() == "PASSWORD"
+
+
+def test_cobill_carddemo_geometry_paints_balance_and_message():
+    """CB00 blank-after-READ: COBIL0A SEND buffer must unpack with FILLER X(4) (7/7)."""
+    from omf.model.air import AIRModel
+
+    air_path = Path(__file__).resolve().parents[2] / ".omf" / "application-model.json"
+    if not air_path.is_file():
+        return
+    air = AIRModel.model_validate_json(air_path.read_text())
+    m = air.mapsets["COBIL00"].maps[0]
+    assert m.data_offset == 7
+    assert m.block_overhead == 7
+    sb = ScreenBuffer()
+    packed = sb.pack_input_buffer(
+        m,
+        {
+            "TRNNAME": "CB00",
+            "TITLE01": "AWS Mainframe Modernization",
+            "CURDATE": "12/11/26",
+            "PGMNAME": "COBIL00C",
+            "TITLE02": "CardDemo",
+            "CURTIME": "13:55:00",
+            "ACTIDIN": "00000000050",
+            "CURBAL": "+000000999.99",
+            "CONFIRM": " ",
+            "ERRMSG": "Confirm to make a bill payment...",
+        },
+    )
+    assert len(packed) == 294
+    vals = sb._extract_symbolic_values(m, packed)
+    assert vals["CURBAL"].startswith("+000000999.99")
+    assert "Confirm to make a bill payment" in vals["ERRMSG"]
+    sb.load_bms_map(m, packed)
+    text = sb.render_text()
+    assert "+000000999.99" in text
+    assert "Confirm to make a bill payment" in text
+    assert "Bill Payment" in text
+

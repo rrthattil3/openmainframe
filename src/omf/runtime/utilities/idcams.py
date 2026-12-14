@@ -42,8 +42,8 @@ class IdcamsUtility(BaseUtility):
                 cc = self._handle_define_cluster(cmd_text)
                 maxcc = max(maxcc, cc)
 
-            # 3. DEFINE AIX
-            elif "DEFINE AIX" in cmd_upper:
+            # 3. DEFINE AIX / ALTERNATEINDEX
+            elif "DEFINE AIX" in cmd_upper or "DEFINE ALTERNATEINDEX" in cmd_upper:
                 cc = self._handle_define_aix(cmd_text)
                 maxcc = max(maxcc, cc)
 
@@ -62,6 +62,11 @@ class IdcamsUtility(BaseUtility):
                 cc = self._handle_repro(cmd_text, dd_map)
                 maxcc = max(maxcc, cc)
 
+            # 6b. BLDINDEX
+            elif cmd_upper.startswith("BLDINDEX"):
+                cc = self._handle_bldindex(cmd_text, dd_map)
+                maxcc = max(maxcc, cc)
+
             # 7. SET MAXCC
             elif "SET MAXCC" in cmd_upper:
                 m_set = re.search(r"SET\s+MAXCC\s*=\s*(\d+)", cmd_upper)
@@ -69,7 +74,7 @@ class IdcamsUtility(BaseUtility):
                     maxcc = int(m_set.group(1))
             elif cmd_upper.startswith(("IF ", "ELSE", "END")):
                 continue
-            elif cmd_upper.split(" ", 1)[0] in ("BLDINDEX", "ALTER", "PRINT", "EXPORT", "IMPORT", "VERIFY", "DIAGNOSE"):
+            elif cmd_upper.split(" ", 1)[0] in ("ALTER", "PRINT", "EXPORT", "IMPORT", "VERIFY", "DIAGNOSE"):
                 if self.spool:
                     try:
                         self.spool.write_sysprint(f"UNSUPPORTED IDCAMS COMMAND: {cmd_upper[:80]}\n")
@@ -115,6 +120,7 @@ class IdcamsUtility(BaseUtility):
         # Delete from DB
         self.dataset_mgr.db.execute("DELETE FROM omf_datasets WHERE dsn = ?;", (dsn,))
         self.dataset_mgr.db.execute("DELETE FROM omf_dataset_records WHERE dsn = ?;", (dsn,))
+        self.dataset_mgr.db.execute("DELETE FROM omf_dataset_relations WHERE dsn = ?;", (dsn,))
         self.dataset_mgr.db.commit()
         return 0
 
@@ -151,23 +157,30 @@ class IdcamsUtility(BaseUtility):
     def _handle_define_aix(self, cmd: str) -> int:
         m_name = re.search(r"NAME\s*\(\s*([A-Z0-9_\.\-]+)\s*\)", cmd, re.IGNORECASE)
         m_relate = re.search(r"RELATE\s*\(\s*([A-Z0-9_\.\-]+)\s*\)", cmd, re.IGNORECASE)
-        m_keys = re.search(r"KEYS\s*\(\s*(\d+)\s+(\d+)\s*\)", cmd, re.IGNORECASE)
+        m_keys = re.search(r"KEYS\s*\(\s*(\d+)\s*[,\s]\s*(\d+)\s*\)", cmd, re.IGNORECASE)
 
         if not m_name:
             return 8
         dsn = m_name.group(1).strip().upper()
+        base = m_relate.group(1).strip().upper() if m_relate else ""
         k_len = int(m_keys.group(1)) if m_keys else 0
         k_off = int(m_keys.group(2)) if m_keys else 0
 
         self.dataset_mgr.define_cluster(dsn, "AIX", 80, "F", k_off, k_len)
+        if base and hasattr(self.dataset_mgr, "define_aix"):
+            self.dataset_mgr.define_aix(dsn, base, k_off, k_len)
         return 0
 
     def _handle_define_path(self, cmd: str) -> int:
         m_name = re.search(r"NAME\s*\(\s*([A-Z0-9_\.\-]+)\s*\)", cmd, re.IGNORECASE)
+        m_entry = re.search(r"PATHENTRY\s*\(\s*([A-Z0-9_\.\-]+)\s*\)", cmd, re.IGNORECASE)
         if not m_name:
             return 8
         dsn = m_name.group(1).strip().upper()
+        entry = m_entry.group(1).strip().upper() if m_entry else ""
         self.dataset_mgr.define_cluster(dsn, "PATH", 80, "F", 0, 0)
+        if entry and hasattr(self.dataset_mgr, "define_path"):
+            self.dataset_mgr.define_path(dsn, entry)
         return 0
 
     def _handle_define_gdg(self, cmd: str) -> int:
@@ -178,6 +191,51 @@ class IdcamsUtility(BaseUtility):
         dsn = m_name.group(1).strip().upper()
         lim = int(m_lim.group(1)) if m_lim else 5
         self.dataset_mgr.define_gdg(dsn, lim)
+        return 0
+
+    def _handle_bldindex(self, cmd: str, dd_map: Dict[str, Any]) -> int:
+        """Builds an alternate index from base dataset records (generic AIX support)."""
+        m_in = re.search(r"INDATASET\s*\(\s*([A-Z0-9_\.\-]+)\s*\)", cmd, re.IGNORECASE)
+        m_out = re.search(r"OUTDATASET\s*\(\s*([A-Z0-9_\.\-]+)\s*\)", cmd, re.IGNORECASE)
+        in_dsn = m_in.group(1).strip().upper() if m_in else ""
+        out_dsn = m_out.group(1).strip().upper() if m_out else ""
+        # Also accept DDNAME forms
+        if not in_dsn:
+            m = re.search(r"INFILE\s*\(\s*([A-Z0-9_\-]+)\s*\)", cmd, re.IGNORECASE)
+            if m:
+                dd = dd_map.get(m.group(1).strip().upper())
+                in_dsn = (getattr(dd, "dsn", None) or "").upper() if dd else ""
+        if not out_dsn:
+            m = re.search(r"OUTFILE\s*\(\s*([A-Z0-9_\-]+)\s*\)", cmd, re.IGNORECASE)
+            if m:
+                dd = dd_map.get(m.group(1).strip().upper())
+                out_dsn = (getattr(dd, "dsn", None) or "").upper() if dd else ""
+
+        if not out_dsn:
+            self.last_not_run = "BLDINDEX missing OUTDATASET"
+            return 12
+        # Ensure relation exists (if only out_dsn given, try to resolve)
+        if not in_dsn and hasattr(self.dataset_mgr, "resolve_aix"):
+            info = self.dataset_mgr.resolve_aix(out_dsn)
+            if info:
+                in_dsn = info.get("base_dsn") or ""
+        if not in_dsn:
+            # best effort: cannot determine base
+            self.last_not_run = "BLDINDEX missing INDATASET"
+            return 12
+        # Make sure AIX relation knows base (in case DEFINE AIX didn't capture RELATE)
+        if hasattr(self.dataset_mgr, "get_relation") and hasattr(self.dataset_mgr, "define_aix"):
+            rel = self.dataset_mgr.get_relation(out_dsn)
+            if rel and rel.get("relation_type") == "AIX" and not rel.get("base_dsn"):
+                self.dataset_mgr.define_aix(out_dsn, in_dsn, int(rel.get("key_offset") or 0), int(rel.get("key_length") or 0))
+        built = 0
+        if hasattr(self.dataset_mgr, "build_aix"):
+            built = self.dataset_mgr.build_aix(out_dsn, in_dsn)
+        if self.spool:
+            try:
+                self.spool.write_sysprint(f"BLDINDEX BUILT {built} RECORD(S) FOR {out_dsn} FROM {in_dsn}\n")
+            except Exception:
+                pass
         return 0
 
     def _handle_repro(self, cmd: str, dd_map: Dict[str, Any]) -> int:

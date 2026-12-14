@@ -93,3 +93,65 @@ def test_dli_where_key_miss_is_ge(tmp_path):
     dli.call("ISRT", "ORDER", b"KEY0000001PAYLOAD")
     status, _ = dli.call("GU", "ORDER", b"", pcb=1, key=b"MISSINGKEY")
     assert status == "GE"
+
+
+def test_omfdli_six_field_bridge_line_gets_reply(tmp_path):
+    """Native OMFDLI uses 6 pipe fields; host must reply (not drop as short CICS line)."""
+    import socket
+
+    from omf.model.air import AIRModel
+    from omf.runtime.cics.host import CicsHost
+    from omf.runtime.datasets.manager import DatasetManager
+
+    db = SQLiteProvider(tmp_path / "dli_bridge.sqlite")
+    host = CicsHost(
+        AIRModel(application_id="t", source_root=str(tmp_path)),
+        DatasetManager(db),
+        host="127.0.0.1",
+        port=0,
+        build_dir=tmp_path,
+        base_dir=tmp_path,
+    )
+    port = host.start()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            # Exact wire shape from cics_bridge.c OMFDLI snprintf
+            sock.sendall(b"OMFDLI|SCHD|||1|\n")
+            resp = sock.makefile("r", encoding="latin-1", newline="\n").readline()
+        assert resp, "host dropped 6-field OMFDLI line (no reply)"
+        status = resp.split("|", 1)[0]
+        assert len(status) >= 2
+        assert status[:2] == "  "  # SCHD success
+    finally:
+        host.stop()
+
+
+def test_assign_startcode_is_real_cics_code(tmp_path):
+    from omf.model.air import AIRModel
+    from omf.runtime.cics.host import CicsHost
+    from omf.runtime.datasets.manager import DatasetManager
+
+    db = SQLiteProvider(tmp_path / "assign.sqlite")
+    host = CicsHost(
+        AIRModel(application_id="t", source_root=str(tmp_path)),
+        DatasetManager(db),
+        build_dir=tmp_path,
+        base_dir=tmp_path,
+    )
+    resp, resp2, ret_len, out, _ = host.process_command(
+        "ASSIGN", "STARTCODE", "", 0, 2, b"", b"", session_id="s1"
+    )
+    assert (resp, resp2) == (0, 0)
+    assert out[:2] == b"TD"
+    for field, needle in (
+        ("APPLID", b"APPLID"),
+        ("USERID", b"USERID"),
+        ("SYSID", b"SYSID"),
+        ("FACILITY", b"FACILITY"),
+    ):
+        _, _, _, out, _ = host.process_command(
+            "ASSIGN", field, "", 0, 8, b"", b"", session_id="s1"
+        )
+        assert not out.startswith(b"OMF"), f"ASSIGN {field} still OMF-prefixed: {out!r}"
+        assert needle in out

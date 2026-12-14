@@ -3,6 +3,10 @@
 from typing import Any, Dict, List, Optional, Tuple
 from omf.model.air import BmsField, BmsMap
 
+# DFHBMSCA attribute bytes used by COBOL MOVE … TO fieldA before SEND MAP.
+_ATTR_UNPROT = {0x01, 0x40, 0x41, 0x48, 0x50}  # FSE, UNP, UNIMD, UNINT, UNN
+_ATTR_PROT = {0x60, 0x69, 0x6C, 0x70}  # PRO, PRF, PFD, PRN
+
 
 class ScreenBuffer:
     """Maintains a 24x80 3270 character matrix and field attribute map."""
@@ -55,6 +59,8 @@ class ScreenBuffer:
                 is_protected=True,
             )
 
+        runtime_attrs = self._extract_symbolic_attrs(bms_map, raw_data)
+
         for field in bms_map.fields:
             # 1-based to 0-based (support both AIR model and legacy attribute names)
             line = getattr(field, "line", None)
@@ -94,6 +100,11 @@ class ScreenBuffer:
                 attr_prot = bool(getattr(field, "attr_prot", False))
                 attr_skip = bool(getattr(field, "attr_skip", False))
                 is_prot = attr_prot or attr_skip
+            # COBOL may MOVE DFHBMFSE/UNP into fieldA before SEND MAP — honor that.
+            if field.name and field.name in runtime_attrs:
+                runtime_prot = self._attr_byte_protected(runtime_attrs[field.name])
+                if runtime_prot is not None:
+                    is_prot = runtime_prot
 
             val = ""
             if field.name and field.name in values_by_name:
@@ -171,6 +182,40 @@ class ScreenBuffer:
             return 7
         return 5
 
+    @staticmethod
+    def _attr_byte_protected(attr: int) -> Optional[bool]:
+        """Return True/False when attr is a known BMS protect/unprotect byte; else None."""
+        a = int(attr) & 0xFF
+        if a in _ATTR_UNPROT:
+            return False
+        if a in _ATTR_PROT:
+            return True
+        return None
+
+    def _iter_symbolic_blocks(self, bms_map: BmsMap, raw_data: bytes):
+        named = self._named_fields(bms_map)
+        if not named or not raw_data:
+            return
+        offset = 12
+        for f in named:
+            flen = self._field_length(f)
+            overhead = self._field_block_overhead(bms_map, f)
+            block = overhead + flen
+            data_off = self._field_data_offset(bms_map, f)
+            if offset + block > len(raw_data):
+                return
+            yield f, offset, data_off, flen, overhead, block
+            offset += block
+
+    def _extract_symbolic_attrs(self, bms_map: BmsMap, raw_data: bytes) -> Dict[str, int]:
+        """Extract per-field attribute (A) bytes from a symbolic SEND MAP buffer."""
+        result: Dict[str, int] = {}
+        for f, offset, _data_off, _flen, _oh, _block in self._iter_symbolic_blocks(bms_map, raw_data):
+            if offset + 3 > len(raw_data):
+                break
+            result[f.name] = raw_data[offset + 2]
+        return result
+
     def _extract_symbolic_values(self, bms_map: BmsMap, raw_data: bytes) -> Dict[str, str]:
         """Best-effort extraction of named field values from symbolic I/O map buffers."""
         result: Dict[str, str] = {}
@@ -182,21 +227,11 @@ class ScreenBuffer:
 
         # Symbolic layout: 12-byte prefix + [overhead+n] per named field.
         # Data sits at data_offset within each block.
-        offset = 12
-        ok_overlay = offset <= len(raw_data)
         temp_overlay: Dict[str, str] = {}
-        for f in named:
-            flen = self._field_length(f)
-            overhead = self._field_block_overhead(bms_map, f)
-            block = overhead + flen
-            data_off = self._field_data_offset(bms_map, f)
-            if offset + block > len(raw_data):
-                ok_overlay = False
-                break
+        for f, offset, data_off, flen, _oh, _block in self._iter_symbolic_blocks(bms_map, raw_data):
             data = raw_data[offset + data_off : offset + data_off + flen]
             temp_overlay[f.name] = data.decode("latin-1", errors="replace").replace("\x00", " ")
-            offset += block
-        if ok_overlay and temp_overlay:
+        if temp_overlay:
             return temp_overlay
 
         # Fallback: sequential named-field data slices (legacy/simplified buffers)
@@ -209,7 +244,6 @@ class ScreenBuffer:
             result[f.name] = data.decode("latin-1", errors="replace").replace("\x00", " ")
             offset += flen
         return result
-
     def pack_input_buffer(self, bms_map: BmsMap, user_inputs: Dict[str, str], template: Optional[bytes] = None) -> bytes:
         """Packs user-entered field values into symbolic input-map buffer for RECEIVE MAP."""
         named = self._named_fields(bms_map)
@@ -246,32 +280,49 @@ class ScreenBuffer:
                 val = default_val
                 modified = False
 
-            val_bytes = val.encode("latin-1", errors="replace").ljust(flen, b" ")[:flen]
-            if modified:
+            if modified and not val.rstrip():
+                # Empty typed value ≡ unmodified empty field: L=0, data low-values
+                # (spaces would bypass CUSTNOI = LOW-VALUES and DEEDIT to all zeros).
+                self._pack_empty_field_block(out, offset, data_off, flen, overhead)
+            elif modified:
+                val_bytes = val.encode("latin-1", errors="replace").ljust(flen, b" ")[:flen]
                 # Length of entered data (trim trailing spaces) in big-endian COMP PIC S9(4)
                 entered_len = len(val.rstrip())
                 out[offset:offset + 2] = entered_len.to_bytes(2, byteorder="big", signed=False)
-            else:
-                # Keep template length/flags when available
-                if not template:
-                    out[offset:offset + 2] = (0).to_bytes(2, byteorder="big", signed=False)
-
-            # A/attribute byte: preserve template if present, else null
-            if not template:
+                out[offset + data_off : offset + data_off + flen] = val_bytes
+            elif not template:
+                val_bytes = val.encode("latin-1", errors="replace").ljust(flen, b" ")[:flen]
+                out[offset:offset + 2] = (0).to_bytes(2, byteorder="big", signed=False)
                 out[offset + 2] = 0x00
-
-            out[offset + data_off : offset + data_off + flen] = val_bytes
-            # Trailing extended attrs (after data for OMF +3). Preserve template when present.
-            if not template:
+                out[offset + data_off : offset + data_off + flen] = val_bytes
+                # Trailing extended attrs (after data for OMF +3).
                 if data_off == 3 and overhead >= 5:
                     out[offset + 3 + flen] = 0x00
                     out[offset + 4 + flen] = 0x00
                 elif data_off in (5, 7):
-                    # L(2)+A(1) already set; bytes 3..(data_off-1) are FILLER before I
                     for i in range(3, data_off):
                         if out[offset + i] == 0:
                             out[offset + i] = 0x00
+            else:
+                # Unmodified + template: keep FSET retransmit, but strip BMS cursor
+                # sentinel L=-1 (MOVE -1 TO fieldL before SEND MAP CURSOR). That
+                # halfword must not reach RECEIVE as a length for ref-mod/NUMVAL.
+                tmpl_len = int.from_bytes(out[offset:offset + 2], "big", signed=True)
+                if tmpl_len == -1:
+                    self._pack_empty_field_block(out, offset, data_off, flen, overhead)
             offset += block
 
         return bytes(out)
+
+    @staticmethod
+    def _pack_empty_field_block(
+        out: bytearray, offset: int, data_off: int, flen: int, overhead: int
+    ) -> None:
+        """Write L=0, A=0, data low-values for an empty/unmodified RECEIVE field."""
+        out[offset:offset + 2] = (0).to_bytes(2, byteorder="big", signed=False)
+        out[offset + 2] = 0x00
+        out[offset + data_off : offset + data_off + flen] = b"\x00" * flen
+        if data_off == 3 and overhead >= 5:
+            out[offset + 3 + flen] = 0x00
+            out[offset + 4 + flen] = 0x00
 

@@ -24,6 +24,8 @@ class SqlTranslator:
 
         reports: List[Dict[str, Any]] = []
         cursors: Dict[str, Dict[str, Any]] = {}
+        # DCLGEN VARCHAR hosts: group NAME with elementary NAME-LEN + NAME-TEXT
+        varchar_hosts = cls._varchar_host_names(source_code)
         block_pat = re.compile(
             r"^[ \t0-9]*EXEC\s+SQL\s+(.*?)\s+END-EXEC\.?[ \t0-9]*",
             re.IGNORECASE | re.DOTALL | re.MULTILINE,
@@ -101,7 +103,15 @@ class SqlTranslator:
                 exec_text = norm
                 if op == "OPEN" and info.get("sql"):
                     exec_text = f"OPEN {cursor} FOR {info.get('sql')}"
-                return cls._emit_runtime_call(op, norm, dot, inputs=inputs, outputs=outputs, exec_text=exec_text)
+                return cls._emit_runtime_call(
+                    op,
+                    norm,
+                    dot,
+                    inputs=inputs,
+                    outputs=outputs,
+                    exec_text=exec_text,
+                    varchar_hosts=varchar_hosts,
+                )
 
             # CALL stored procedure (deterministic dispatch)
             if re.match(r"^CALL\b", norm_u):
@@ -115,7 +125,15 @@ class SqlTranslator:
                     )
                 )
                 inputs, outputs, exec_text = cls._split_host_roles(norm)
-                return cls._emit_runtime_call("CALL", norm, dot, inputs=inputs, outputs=outputs, exec_text=exec_text)
+                return cls._emit_runtime_call(
+                    "CALL",
+                    norm,
+                    dot,
+                    inputs=inputs,
+                    outputs=outputs,
+                    exec_text=exec_text,
+                    varchar_hosts=varchar_hosts,
+                )
 
             # LOCK TABLE (deterministic no-op on SQLite; report explicit behavior)
             if re.match(r"^LOCK\s+TABLE\b", norm_u):
@@ -143,7 +161,15 @@ class SqlTranslator:
                     )
                 )
                 inputs, outputs, exec_text = cls._split_host_roles(norm)
-                return cls._emit_runtime_call(op, norm, dot, inputs=inputs, outputs=outputs, exec_text=exec_text)
+                return cls._emit_runtime_call(
+                    op,
+                    norm,
+                    dot,
+                    inputs=inputs,
+                    outputs=outputs,
+                    exec_text=exec_text,
+                    varchar_hosts=varchar_hosts,
+                )
 
             # Anything else is unsupported
             reports.append(
@@ -266,6 +292,17 @@ class SqlTranslator:
         return re.findall(r":([A-Z0-9_\-]+)", stmt or "", flags=re.IGNORECASE)
 
     @classmethod
+    def _varchar_host_names(cls, source_code: str) -> set:
+        """Detect DCLGEN VARCHAR group hosts (NAME with NAME-LEN and NAME-TEXT)."""
+        upper = (source_code or "").upper()
+        found = set()
+        for match in re.finditer(r"\b([A-Z0-9][A-Z0-9\-]*)-TEXT\b", upper):
+            base = match.group(1)
+            if re.search(rf"\b{re.escape(base)}-LEN\b", upper):
+                found.add(base)
+        return found
+
+    @classmethod
     def _into_targets(cls, stmt: str) -> List[str]:
         # INSERT INTO ... is a table target, not a host-variable output clause.
         if re.match(r"\s*INSERT\b", stmt or "", flags=re.IGNORECASE):
@@ -316,14 +353,9 @@ class SqlTranslator:
                 count=1,
                 flags=re.IGNORECASE | re.DOTALL,
             )
-        inputs: List[str] = []
-        seen: set = set()
-        for name in cls._host_names(without_into):
-            upper = name.upper()
-            if upper in seen:
-                continue
-            seen.add(upper)
-            inputs.append(upper)
+        # Occurrence order (not unique-by-name): each :HOST maps to one ? bind slot.
+        # Repeated hosts (e.g. OR filter flags) must pack the same COBOL field twice.
+        inputs = [name.upper() for name in cls._host_names(without_into)]
         exec_text = re.sub(r":[A-Z0-9_\-]+", "?", stmt or "", flags=re.IGNORECASE)
         exec_text = re.sub(r"\bINTO\s+\?(?:\s*,\s*\?)*", " ", exec_text, count=1, flags=re.IGNORECASE)
         return inputs, outputs, " ".join(exec_text.split())
@@ -337,10 +369,12 @@ class SqlTranslator:
         inputs: Optional[List[str]] = None,
         outputs: Optional[List[str]] = None,
         exec_text: Optional[str] = None,
+        varchar_hosts: Optional[set] = None,
     ) -> str:
         op_clean = (op or "").strip().upper() or "SQL"
         inputs = [name.upper() for name in (inputs or [])]
         outputs = [name.upper() for name in (outputs or [])]
+        varchar_hosts = {name.upper() for name in (varchar_hosts or set())}
         if len(inputs) + len(outputs) > 32:
             return cls._emit_unsupported(stmt, dot)
         stmt_clean = cls._clean_statement(exec_text or stmt)
@@ -353,7 +387,11 @@ class SqlTranslator:
         ]
         for index, name in enumerate(inputs):
             start = index * 32 + 1
-            lines.append(f"           MOVE {name} TO OMF-SQL-HOSTS({start}:32)")
+            # VARCHAR groups: move TEXT only so the 32-byte slot is flat payload.
+            if name in varchar_hosts:
+                lines.append(f"           MOVE {name}-TEXT TO OMF-SQL-HOSTS({start}:32)")
+            else:
+                lines.append(f"           MOVE {name} TO OMF-SQL-HOSTS({start}:32)")
         lines.extend(
             [
                 "           CALL 'OMFSQL' USING BY REFERENCE OMF-SQL-OP",
@@ -362,11 +400,18 @@ class SqlTranslator:
                 "               BY REFERENCE OMF-SQL-HOSTS",
             ]
         )
-        # Runtime pack_slots writes INTO/FETCH values at slot 0..out-1 in the
-        # returned hosts buffer (inputs are only used for pre-CALL binding).
+        # Runtime pack_slots writes INTO/FETCH values at slot 0..out-1 as flat text.
+        # DCLGEN VARCHAR groups expect LEN+TEXT — move into -TEXT and set -LEN.
         for index, name in enumerate(outputs):
             start = index * 32 + 1
-            lines.append(f"           MOVE OMF-SQL-HOSTS({start}:32) TO {name}")
+            if name in varchar_hosts:
+                lines.append(f"           MOVE OMF-SQL-HOSTS({start}:32) TO {name}-TEXT")
+                # Keep each line <= col 72 (GnuCOBOL fixed format).
+                lines.append(f"           COMPUTE {name}-LEN =")
+                lines.append(f"               FUNCTION LENGTH(")
+                lines.append(f"               FUNCTION TRIM({name}-TEXT))")
+            else:
+                lines.append(f"           MOVE OMF-SQL-HOSTS({start}:32) TO {name}")
         lines.extend(
             [
                 "           IF SQLCODE = 0 AND SQLSTATE = '00000'",

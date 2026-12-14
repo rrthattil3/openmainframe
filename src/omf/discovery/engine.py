@@ -207,6 +207,11 @@ class DiscoveryEngine:
                     air.jobs[j.job_name] = j
                 for pr in procs:
                     air.procs[pr.proc_name] = pr
+                    # JOBLIB/PDS member name may differ from the PROC card name
+                    # (e.g. TRANREPT.prc defines //REPROC PROC).
+                    stem = p.stem.upper()
+                    if stem and stem != (pr.proc_name or "").upper():
+                        air.procs[stem] = pr
 
         # 5. Parse DB2 DDL / SQL / DCLGEN / JCL-embedded CREATE TABLE artifacts
         for p in all_files:

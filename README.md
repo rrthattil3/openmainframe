@@ -245,6 +245,11 @@ The bottom mapping bar shows the effective bindings and profile. Set `show_keyma
 - **USRSEC vs other datasets:** USRSEC contains CICS signon users. It is different from account/customer/card datasets; missing account/customer data does not imply missing USRSEC users.
 - **USRSEC password layout:** In the CardDemo data layout, `SEC-USR-PWD` is 8 characters and `SEC-USR-TYPE` is 1 character. The `PASSWORDA`-style JCL initialization value represents password+type (`PASSWORD` + `A`). Signing in as `ADMIN001` / `PASSWORD` is expected with the 8-char password compare.
 
+#### Local DB2 (SQLite) vs `omf data load`
+- **`omf data load`** loads VSAM/PS datasets from LISTCAT/catalog + flat data files only. Apps that are DB2-backed with no packaged VSAM will correctly report 0 datasets loaded.
+- **Local DB2 alternative:** discover evidenced DDL (`.sql`/`.ddl`, DCLGEN `DECLARE TABLE`, CREATE TABLE in setup/install JCL) into AIR, then `omf db apply-ddl <app>` or `omf db provision <app>` to create SQLite tables. DSNTEP2 SYSIN is executed like DSNTIAD under `sqlite-runtime`.
+- **Seed data:** only from evidenced generators (e.g. BANKDATA with PARM from setup JCL via `omf db provision --run-seed` after build). Do not invent business rows; schema-only empty tables are valid when no seed artifact exists.
+
 #### Known unrelated build failures
 - `CBEXPORT` and `CBIMPORT` may fail with `EXPORT-SEQUENCE-NUM` build errors in the current baseline. These are unrelated to v3.0.2 terminal/CICS input-state fixes unless explicitly scoped.
 

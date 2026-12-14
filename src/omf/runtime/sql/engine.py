@@ -6,6 +6,7 @@ Unsupported syntax returns an explicit non-success SQLCODE. Success is never fab
 from __future__ import annotations
 
 import re
+import struct
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -42,7 +43,23 @@ def pack_slots(values: List[Any], count: Optional[int] = None) -> bytes:
 
 
 def slot_text(slot: bytes) -> str:
-    return slot.decode("latin-1", errors="replace").rstrip()
+    """Decode one 32-byte host slot.
+
+    DCLGEN VARCHAR groups MOVE as big-endian S9(4) COMP LEN + TEXT. Detect that
+    layout when LEN is a plausible payload size; otherwise treat as flat CHAR.
+    When LEN exceeds the slot payload (e.g. PIC X(50) group into 32 bytes),
+    take min(LEN, SLOT-2) of the following text instead of decoding the NUL prefix.
+    """
+    raw = slot or b""
+    if len(raw) >= 2:
+        length = struct.unpack(">h", raw[:2])[0]
+        if 0 <= length <= SLOT - 2:
+            return raw[2 : 2 + length].decode("latin-1", errors="replace")
+        # Truncated VARCHAR: high byte 0, LEN in 1..255 but larger than slot text.
+        if raw[0] == 0 and 1 <= length <= 255:
+            avail = min(length, SLOT - 2, len(raw) - 2)
+            return raw[2 : 2 + avail].decode("latin-1", errors="replace")
+    return raw.decode("latin-1", errors="replace").rstrip()
 
 
 class SqlRuntime:
@@ -278,15 +295,19 @@ def _normalize_db2_sql(sql_text: str) -> str:
         sql,
         flags=re.IGNORECASE,
     )
+    # Strip stray COBOL sequence numbers left on END-EXEC / card edges (all DML).
+    # Must run before FETCH FIRST -> LIMIT so we do not strip the LIMIT count.
+    sql = re.sub(r"\s+\d{4,8}\s*$", "", sql)
+    # DB2 cursor ornaments SQLite rejects (INQACCCU ACC-CURSOR, etc.).
+    sql = re.sub(r"\bFOR\s+FETCH\s+ONLY\b", "", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bWITH\s+HOLD\b", "", sql, flags=re.IGNORECASE)
     # DB2 FETCH FIRST n ROWS ONLY -> SQLite LIMIT n.
     m = _FETCH_FIRST_RE.search(sql)
     if m:
         limit = m.group(1)
         sql = _FETCH_FIRST_RE.sub("", sql).rstrip().rstrip(";")
-        # Strip stray COBOL sequence numbers left by preprocessing artifacts.
-        sql = re.sub(r"\s+\d{4,8}\s*$", "", sql)
         sql = f"{sql} LIMIT {limit}"
-    return sql
+    return sql.strip()
 
 
 def _cursor_name(sql_text: str) -> str:

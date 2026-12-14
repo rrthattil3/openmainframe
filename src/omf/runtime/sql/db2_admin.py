@@ -142,6 +142,16 @@ def _handle_dsntiad(sysin: str, db: Any, *, db2_backend: str) -> Db2AdminResult:
         if upper.startswith("SET CURRENT SQLID"):
             out.append(f"  SKIP: {summarize(stmt)} (z/OS SQLID setting not applicable)")
             continue
+        if upper.startswith("COMMIT") or upper.startswith("ROLLBACK"):
+            try:
+                if upper.startswith("COMMIT"):
+                    db.commit()
+                else:
+                    db.rollback()
+            except Exception:
+                pass
+            out.append(f"  OK: {summarize(stmt)}")
+            continue
 
         kind = statement_kind(stmt)
         translated, reason = translate_db2_ddl(stmt, db2_backend=db2_backend)
@@ -180,6 +190,8 @@ def _handle_dsntiad(sysin: str, db: Any, *, db2_backend: str) -> Db2AdminResult:
 
 def split_sql_statements(sysin: str) -> List[str]:
     text = (sysin or "").replace("\r\n", "\n")
+    # Strip /* ... */ block comments (common in DB2 ctl members)
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
     # Remove SQL line comments
     cleaned: List[str] = []
     for line in text.splitlines():
@@ -252,6 +264,12 @@ def translate_db2_ddl(stmt: str, *, db2_backend: str) -> Tuple[Optional[str], Op
         return None, {"level": "compat", "reason": f"z/OS DB2 physical object not required in {db2_backend}"}
     if upper.startswith("GRANT ") or upper.startswith("REVOKE "):
         return None, {"level": "compat", "reason": f"authorization statement not enforced in {db2_backend}"}
+    # Referential ALTER ... FOREIGN KEY is not applied in sqlite-runtime (schema already created)
+    if re.match(r"ALTER\s+TABLE\b", upper) and "FOREIGN KEY" in upper:
+        return None, {
+            "level": "compat",
+            "reason": f"FOREIGN KEY alter not enforced in {db2_backend}",
+        }
     if upper.startswith("COMMIT") or upper.startswith("ROLLBACK"):
         return stmt.strip().rstrip(";"), None
 
@@ -420,8 +438,17 @@ def normalize_table_name(name: str) -> str:
     return raw
 
 
+_SYSDUMMY_RE = re.compile(
+    r"\bFROM\s+(?:SYSIBM\.)?SYSDUMMY1\b(?:\s+(?!FETCH\b|WHERE\b|ORDER\b|GROUP\b|HAVING\b|FOR\b|UNION\b|WITH\b|LIMIT\b)\w+)?",
+    re.IGNORECASE,
+)
+
+
 def _normalize_sql(stmt: str) -> str:
     s = stmt.strip().rstrip(";")
+    # DB2 dummy table → SQLite-compatible subselect (same idiom as runtime SQL engine)
+    if _SYSDUMMY_RE.search(s):
+        s = _SYSDUMMY_RE.sub("FROM (SELECT 1 AS IBMREQD) AS SYSDUMMY1", s)
     # strip schema qualifier in common table positions
     s = re.sub(
         r"\b(FROM|JOIN|UPDATE|INTO|TABLE)\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b",

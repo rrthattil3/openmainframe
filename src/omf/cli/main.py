@@ -517,6 +517,10 @@ def run_job_cmd(job_name, file, config_path):
     status_str = f"[CC {cc:04d}] {res['status']}"
     click.echo(f"Job '{target_job.job_name}' finished: {status_str}")
     click.echo(f"  Job ID: {res['job_id']}")
+    from omf.runtime.jes.spool import format_job_result_sysout
+
+    click.echo("")
+    click.echo(format_job_result_sysout(res))
     for s in res["steps"]:
         click.echo(f"  Step {s['step_name']:<8} | Program: {s['program']:<8} | CC: {s['return_code']:04d} | Duration: {s['duration_seconds']}s")
     click.echo(f"  Spool Output: {cfg.paths.spool}/{res['job_id']}/")
@@ -642,7 +646,39 @@ def serve(host, port, config_path):
     build_str = str(build_dir)
     if build_str not in lib_parts:
         os.environ["COB_LIBRARY_PATH"] = os.pathsep.join([build_str] + lib_parts) if lib_parts else build_str
-    host_server = CicsHost(air, ds_mgr, host=bind_host, port=bind_port, build_dir=build_dir, base_dir=base_dir, config=cfg)
+    from omf.runtime.jes.executor import JesJobExecutor
+    from omf.runtime.jes.spool import format_job_result_sysout
+    from omf.discovery.jcl.parser import JclParser
+
+    spool_dir = ConfigManager.resolve_path(base_dir, cfg.paths.spool)
+    jes_executor = JesJobExecutor(
+        ds_mgr, air=air, base_dir=base_dir, build_dir=build_dir, spool_dir=spool_dir
+    )
+
+    def _submit_intrdr_jcl(jcl_text: str) -> None:
+        """Submit a full JCL stream written to the JOBS/INREADER TDQ."""
+        text = (jcl_text or "").strip("\n")
+        if not text.strip():
+            return
+        jobs, _procs = JclParser.parse_text(text, source_name="<JOBS>")
+        if not jobs:
+            click.echo("[OMF-JES] JOBS TDQ submit ignored: no JOB card found", err=True)
+            return
+        for job in jobs:
+            click.echo(f"[OMF-JES] Submitting internal-reader job '{job.job_name}'...")
+            res = jes_executor.run_job(job)
+            click.echo(format_job_result_sysout(res))
+
+    host_server = CicsHost(
+        air,
+        ds_mgr,
+        host=bind_host,
+        port=bind_port,
+        build_dir=build_dir,
+        base_dir=base_dir,
+        config=cfg,
+        jes_submit_callback=_submit_intrdr_jcl,
+    )
 
     try:
         bound_port = host_server.start()

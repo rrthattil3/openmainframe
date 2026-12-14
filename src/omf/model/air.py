@@ -96,6 +96,8 @@ class JclDdStatement(BaseModel):
     recfm: Optional[str] = None
     lrecl: Optional[int] = None
     space: Optional[str] = None
+    # Runtime-resolved physical path (JES DD setup); not from JCL text
+    path: Optional[str] = None
 
 
 class JclStep(BaseModel):

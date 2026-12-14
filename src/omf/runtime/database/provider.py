@@ -88,6 +88,18 @@ class SQLiteProvider(DatabaseProvider):
                 );
             """)
 
+            # VSAM AIX/PATH relations (generic)
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS omf_dataset_relations (
+                    dsn TEXT PRIMARY KEY,
+                    relation_type TEXT NOT NULL,
+                    base_dsn TEXT NOT NULL DEFAULT '',
+                    path_entry TEXT NOT NULL DEFAULT '',
+                    key_offset INTEGER DEFAULT 0,
+                    key_length INTEGER DEFAULT 0
+                );
+            """)
+
             # GDG Generations
             self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS omf_gdg_generations (

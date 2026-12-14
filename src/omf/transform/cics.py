@@ -17,7 +17,7 @@ class CicsTranslator:
            05  OMF-CICS-ARG1           PIC X(16) VALUE SPACES.
            05  OMF-CICS-ARG2           PIC X(16) VALUE SPACES.
            05  OMF-CICS-DUMMY-BUF      PIC X(1)  VALUE SPACES.
-           05  OMF-CICS-DUMMY-KEY      PIC X(1)  VALUE SPACES.
+           05  OMF-CICS-DUMMY-KEY      PIC X(256) VALUE SPACES.
            05  OMF-CICS-LEN            PIC S9(8) COMP VALUE 0.
            05  OMF-CICS-FLAGS          PIC S9(8) COMP VALUE 0.
            05  OMF-CICS-RESP           PIC S9(8) COMP VALUE 0.
@@ -788,11 +788,14 @@ class CicsTranslator:
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
             into_buf = raw_into.strip().upper() if raw_into else "OMF-CICS-DUMMY-BUF"
             rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
+            # FLAG_READ_UPDATE=1 so runtime can track current record for DELETE/REWRITE.
+            update_flag = "1" if re.search(r"\bUPDATE\b", stmt, flags=re.IGNORECASE) else "0"
 
             return f"""           MOVE "READ" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
            MOVE LENGTH OF {into_buf} TO OMF-CICS-LEN
+           MOVE {update_flag} TO OMF-CICS-FLAGS
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
                BY REFERENCE OMF-CICS-ARG1
@@ -833,19 +836,24 @@ class CicsTranslator:
         if "REWRITE" in verb:
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
             raw_from = cls._extract_paren_arg(stmt, "FROM")
+            raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
             from_buf = raw_from.strip().upper() if raw_from else "OMF-CICS-DUMMY-BUF"
+            rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
+            # FLAG_IMPLICIT_RID=2 when RIDFLD omitted (use READ UPDATE current record).
+            rewrite_flags = "0" if raw_rid else "2"
 
             return f"""           MOVE "REWRITE" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
            MOVE LENGTH OF {from_buf} TO OMF-CICS-LEN
+           MOVE {rewrite_flags} TO OMF-CICS-FLAGS
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
                BY REFERENCE OMF-CICS-ARG1
                BY REFERENCE OMF-CICS-ARG2
                BY REFERENCE {from_buf}
-               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE {rid}
                BY REFERENCE OMF-CICS-LEN
                BY REFERENCE OMF-CICS-FLAGS
                BY REFERENCE OMF-CICS-RESP
@@ -857,9 +865,11 @@ class CicsTranslator:
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
             rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
+            delete_flags = "0" if raw_rid else "2"
             return f"""           MOVE "DELETE" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
+           MOVE {delete_flags} TO OMF-CICS-FLAGS
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
                BY REFERENCE OMF-CICS-ARG1

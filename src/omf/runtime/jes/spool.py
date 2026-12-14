@@ -56,7 +56,80 @@ class JobSpool:
             "status": "COMPLETED" if max_cc <= 4 else ("FAILED" if max_cc <= 12 else "ABENDED"),
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "steps": self.steps,
+            "spool_dir": str(self.job_dir),
         }
         self.manifest_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         return manifest
+
+    def format_sysout_summary(self, max_chars: int = 8000) -> str:
+        """Compact SYSOUT for CLI/terminal after job completion."""
+        lines = [
+            f"Job {self.job_name} ({self.job_id})",
+            "",
+            "SYSOUT",
+            "----------",
+        ]
+        for step in self.steps:
+            log_file = step.get("log_file")
+            header = (
+                f"STEP {step.get('step_name')} {step.get('program')} "
+                f"CC={int(step.get('return_code') or 0):04d}"
+            )
+            lines.append(header)
+            if log_file and Path(log_file).is_file():
+                text = Path(log_file).read_text(encoding="latin-1", errors="replace")
+                # Prefer the SYSOUT section body when present
+                if "--- SYSOUT ---" in text:
+                    body = text.split("--- SYSOUT ---", 1)[1]
+                    if "--- SYSERR ---" in body:
+                        body = body.split("--- SYSERR ---", 1)[0]
+                    body = body.strip("\n")
+                    if body:
+                        lines.append(body)
+                else:
+                    # Fall back to full step log minus the header line
+                    rest = "\n".join(text.splitlines()[1:]).strip()
+                    if rest:
+                        lines.append(rest)
+        lines.append("")
+        lines.append(f"Spool: {self.job_dir}")
+        out = "\n".join(lines)
+        if len(out) > max_chars:
+            out = out[: max_chars - 20] + "\n... (truncated)\n"
+        return out
+
+
+def format_job_result_sysout(result: Dict[str, Any], max_chars: int = 8000) -> str:
+    """Build a SYSOUT summary from a ``run_job`` result dict."""
+    spool_dir = result.get("spool_dir")
+    job_name = result.get("job_name") or "JOB"
+    job_id = result.get("job_id") or ""
+    if spool_dir:
+        spool = JobSpool(Path(spool_dir).parent, job_name, job_id=job_id)
+        spool.job_dir = Path(spool_dir)
+        spool.steps = list(result.get("steps") or [])
+        return spool.format_sysout_summary(max_chars=max_chars)
+    # Reconstruct from step log paths alone
+    lines = [f"Job {job_name} ({job_id})", "", "SYSOUT", "----------"]
+    for step in result.get("steps") or []:
+        lines.append(
+            f"STEP {step.get('step_name')} {step.get('program')} "
+            f"CC={int(step.get('return_code') or 0):04d}"
+        )
+        log_file = step.get("log_file")
+        if log_file and Path(log_file).is_file():
+            text = Path(log_file).read_text(encoding="latin-1", errors="replace")
+            if "--- SYSOUT ---" in text:
+                body = text.split("--- SYSOUT ---", 1)[1]
+                if "--- SYSERR ---" in body:
+                    body = body.split("--- SYSERR ---", 1)[0]
+                body = body.strip("\n")
+                if body:
+                    lines.append(body)
+    if spool_dir:
+        lines.extend(["", f"Spool: {spool_dir}"])
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        out = out[: max_chars - 20] + "\n... (truncated)\n"
+    return out
 

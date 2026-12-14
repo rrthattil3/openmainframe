@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from omf.model.air import AIRModel, JclJob, JclStep, JclDdStatement
-from omf.runtime.datasets.manager import DatasetManager
+from omf.runtime.datasets.manager import DatasetManager, parse_dsn_reference
+from omf.runtime.datasets.pds_members import resolve_pds_member_file
 from omf.runtime.jes.spool import JobSpool
 from omf.runtime.utilities.registry import UtilityRegistry
 
@@ -33,6 +34,7 @@ class JesJobExecutor:
         self.air = air
         self.utility_reg = UtilityRegistry(self.dataset_mgr, base_dir=self.base_dir)
         self._last_ikjeft01_not_run: List[Dict[str, str]] = []
+        self._last_pds_member_notes: List[Dict[str, str]] = []
 
     def run_job(self, job: JclJob) -> Dict[str, Any]:
         """Executes a discovered or parsed JclJob."""
@@ -67,6 +69,17 @@ class JesJobExecutor:
 
                 # 2. Setup DD mapping and environment variables
                 step_env, dd_file_map, cleanups = self._setup_step_dds(dd_map, tmp_path)
+                for note in getattr(self, "_last_pds_member_notes", []) or []:
+                    not_run.append(
+                        {
+                            "kind": "jcl",
+                            "statement": f"DD {note.get('dd', '')}",
+                            "reason": (
+                                f"PDS member unresolved: {note.get('dsn', '')} "
+                                f"({note.get('reason', '')})"
+                            ),
+                        }
+                    )
 
                 start_time = time.time()
                 cc = 0
@@ -163,8 +176,8 @@ class JesJobExecutor:
         if not step.cond:
             return False
 
-        # Parse COND=(code, op) e.g. (4, LT) -> skip if 4 < previous_cc (i.e. previous_cc > 4)
-        m = re.search(r"\((\d+)\s*,\s*([A-Z]{2})\)", step.cond, re.IGNORECASE)
+        # Parse COND=(code, op) or stored "code,op" e.g. (4, LT) -> skip if 4 < previous_cc
+        m = re.search(r"\(?\s*(\d+)\s*,\s*([A-Z]{2})\s*\)?", step.cond, re.IGNORECASE)
         if not m:
             return False
 
@@ -187,6 +200,24 @@ class JesJobExecutor:
 
         return False
 
+    def _pds_search_roots(self) -> List[Path]:
+        roots: List[Path] = []
+        if self.air is not None:
+            src = getattr(self.air, "source_root", None)
+            if src:
+                roots.append(Path(src))
+        roots.append(self.base_dir)
+        # Dedupe while preserving order
+        seen = set()
+        out: List[Path] = []
+        for r in roots:
+            key = str(r.resolve()) if r.exists() else str(r)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(r)
+        return out
+
     def _setup_step_dds(
         self, dd_map: Dict[str, JclDdStatement], job_tmp_dir: Path
     ) -> Tuple[Dict[str, str], Dict[str, Path], List[Path]]:
@@ -194,6 +225,7 @@ class JesJobExecutor:
         env = dict(os.environ)
         dd_file_map: Dict[str, Path] = {}
         cleanups: List[Path] = []
+        member_notes: List[Dict[str, str]] = []
 
         # Ensure GnuCOBOL library path includes build directory and native bridge
         build_str = str(self.build_dir)
@@ -210,21 +242,65 @@ class JesJobExecutor:
             # 1. Resolve target physical file
             target_file: Optional[Path] = None
 
-            if dd.dsn:
-                resolved_dsn = self.dataset_mgr.resolve_dsn(dd.dsn)
-                # Check if file exists in dataset manager, export to temp file for COBOL file I/O
-                records = self.dataset_mgr.browse_records(resolved_dsn)
-                target_file = job_tmp_dir / f"{name_upper}.dat"
-                with open(target_file, "wb") as fp:
-                    for r in records:
-                        fp.write(r[1] + b"\n")
-                dd_file_map[name_upper] = target_file
-
-            elif dd.is_instream and dd.instream_data:
+            # Prefer instream DD * when present (even if DSN also set)
+            if dd.is_instream and dd.instream_data:
                 target_file = job_tmp_dir / f"{name_upper}.in"
                 target_file.write_text(dd.instream_data, encoding="latin-1")
                 dd_file_map[name_upper] = target_file
                 cleanups.append(target_file)
+
+            elif dd.dsn:
+                _base, member = parse_dsn_reference(dd.dsn)
+                if member:
+                    path, reason = resolve_pds_member_file(
+                        _base, member, self._pds_search_roots()
+                    )
+                    target_file = job_tmp_dir / f"{name_upper}.dat"
+                    if path is not None:
+                        target_file.write_bytes(path.read_bytes())
+                    else:
+                        target_file.write_bytes(b"")
+                        member_notes.append(
+                            {
+                                "dd": name_upper,
+                                "dsn": dd.dsn.upper(),
+                                "reason": reason or "pds member not resolved",
+                            }
+                        )
+                    dd_file_map[name_upper] = target_file
+                else:
+                    resolved_dsn = self.dataset_mgr.resolve_dsn(dd.dsn)
+                    records = self.dataset_mgr.browse_records(resolved_dsn)
+                    target_file = job_tmp_dir / f"{name_upper}.dat"
+                    ds_info = {}
+                    try:
+                        ds_info = self.dataset_mgr.get_dataset(resolved_dsn) or {}
+                    except Exception:
+                        ds_info = {}
+                    org = (ds_info.get("organization") or "").upper()
+                    key_len = int(ds_info.get("primary_key_length") or 0)
+                    if org in ("KSDS", "INDEXED") and key_len > 0:
+                        # GnuCOBOL INDEXED OPEN needs a real BDB indexed file, not
+                        # newline-delimited sequential export (that yields FS 30).
+                        from omf.runtime.jes.indexed_export import materialize_indexed_file
+
+                        lrecl = int(ds_info.get("lrecl") or 0) or max(
+                            (len(p) for _k, p in records), default=80
+                        )
+                        key_off = int(ds_info.get("primary_key_offset") or 0)
+                        materialize_indexed_file(
+                            records,
+                            lrecl=lrecl,
+                            key_offset=key_off,
+                            key_length=key_len,
+                            out_path=target_file,
+                            work_dir=job_tmp_dir / f"{name_upper}.idxwork",
+                        )
+                    else:
+                        with open(target_file, "wb") as fp:
+                            for r in records:
+                                fp.write(r[1] + b"\n")
+                    dd_file_map[name_upper] = target_file
 
             else:
                 # Sequential scratch / temporary file
@@ -237,11 +313,10 @@ class JesJobExecutor:
                 env[name_upper] = str(target_file)
                 env[f"DD_{name_upper}"] = str(target_file)
                 # Expose resolved temp path for utilities that inspect DD objects
-                try:
-                    setattr(dd, "path", str(target_file))
-                except Exception:
-                    pass
+                dd.path = str(target_file)
 
+        # Stash unresolved PDS member diagnostics for the current step
+        self._last_pds_member_notes = member_notes
         return env, dd_file_map, cleanups
 
     def _handle_post_step_disposition(
@@ -255,6 +330,10 @@ class JesJobExecutor:
 
             # If DD had DSN and was created or modified
             if dd.dsn and target_file.stat().st_size > 0:
+                _base, member = parse_dsn_reference(dd.dsn)
+                if member:
+                    # PDS member control cards are inputs — do not write back as PS keys
+                    continue
                 resolved_dsn = self.dataset_mgr.resolve_dsn(dd.dsn)
                 # Load records back into DatasetManager
                 with open(target_file, "rb") as fp:
@@ -265,8 +344,16 @@ class JesJobExecutor:
 
     def _get_sysin_text(self, dd_map: Dict[str, JclDdStatement]) -> str:
         sysin_dd = dd_map.get("SYSIN") or dd_map.get("SYSTSIN")
-        if sysin_dd and sysin_dd.instream_data:
+        if not sysin_dd:
+            return ""
+        if sysin_dd.instream_data:
             return sysin_dd.instream_data
+        path = getattr(sysin_dd, "path", None)
+        if path:
+            try:
+                return Path(path).read_text(encoding="latin-1", errors="replace")
+            except OSError:
+                return ""
         return ""
 
     def _run_cobol_program(
