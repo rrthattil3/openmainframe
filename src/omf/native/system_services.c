@@ -232,6 +232,118 @@ void CEEDAYS(VString *date_in, VString *format_in, int32_t *output_lillian, Feed
 }
 
 /*
+ * Shared helper: Lilian date for a broken-down calendar date (local or UTC).
+ */
+static int32_t lilian_from_ymd(int year, int month, int day) {
+    int a = (14 - month) / 12;
+    int y = year + 4800 - a;
+    int m = month + 12 * a - 3;
+    int32_t jdn = day + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045;
+    return jdn - 2299160;
+}
+
+static void fill_gregorian17(char *out17, const struct tm *tm, int millis) {
+    /* YYYYMMDDHHMMSSmmm (17 chars) as used by CEELOCT gregorian output */
+    if (!out17 || !tm) return;
+    snprintf(
+        out17,
+        18,
+        "%04d%02d%02d%02d%02d%02d%03d",
+        tm->tm_year + 1900,
+        tm->tm_mon + 1,
+        tm->tm_mday,
+        tm->tm_hour,
+        tm->tm_min,
+        tm->tm_sec,
+        millis < 0 ? 0 : (millis > 999 ? 999 : millis)
+    );
+}
+
+/*
+ * CEELOCT: current local date/time as Lilian, seconds (COMP-2), gregorian X(17).
+ * CALL "CEELOCT" USING lilian, seconds, gregorian, fc
+ */
+void CEELOCT(int32_t *output_lillian, double *output_seconds, char *output_gregorian, FeedbackCode *fc) {
+    time_t now = time(NULL);
+    struct tm local_tm;
+#if defined(_WIN32)
+    localtime_s(&local_tm, &now);
+#else
+    localtime_r(&now, &local_tm);
+#endif
+    int32_t lilian = lilian_from_ymd(local_tm.tm_year + 1900, local_tm.tm_mon + 1, local_tm.tm_mday);
+    double secs = (double)local_tm.tm_hour * 3600.0 + (double)local_tm.tm_min * 60.0 + (double)local_tm.tm_sec;
+    if (output_lillian) set_be_i32(output_lillian, lilian);
+    if (output_seconds) *output_seconds = secs;
+    if (output_gregorian) fill_gregorian17(output_gregorian, &local_tm, 0);
+    if (fc) ceedays_set_feedback(fc, 0, 0);
+}
+
+/*
+ * CEEGMT: current GMT/UTC as Lilian + seconds since midnight (COMP-2) + FC.
+ * CALL 'CEEGMT' USING lilian, seconds, fc
+ */
+void CEEGMT(int32_t *output_lillian, double *output_seconds, FeedbackCode *fc) {
+    time_t now = time(NULL);
+    struct tm gmt_tm;
+#if defined(_WIN32)
+    gmtime_s(&gmt_tm, &now);
+#else
+    gmtime_r(&now, &gmt_tm);
+#endif
+    int32_t lilian = lilian_from_ymd(gmt_tm.tm_year + 1900, gmt_tm.tm_mon + 1, gmt_tm.tm_mday);
+    double secs = (double)gmt_tm.tm_hour * 3600.0 + (double)gmt_tm.tm_min * 60.0 + (double)gmt_tm.tm_sec;
+    if (output_lillian) set_be_i32(output_lillian, lilian);
+    if (output_seconds) *output_seconds = secs;
+    if (fc) ceedays_set_feedback(fc, 0, 0);
+}
+
+/*
+ * CEEDATM: format a Lilian date (or numeric timestamp input) into a character buffer.
+ * CALL 'CEEDATM' USING input, picture(length+format), output [, fc]
+ * Picture is { PIC 9999 COMP length; PIC X(n) format }.
+ */
+void CEEDATM(int32_t *input_lilian, void *picture, char *output_dest, FeedbackCode *fc) {
+    if (!input_lilian || !picture || !output_dest) {
+        if (fc) ceedays_set_feedback(fc, 3, 2515);
+        return;
+    }
+    uint8_t *pic = (uint8_t *)picture;
+    int16_t plen = be_i16(pic);
+    if (plen <= 0 || plen > 80) plen = 14;
+    char fmt[81] = {0};
+    memcpy(fmt, pic + 2, (size_t)plen);
+    fmt[plen] = '\0';
+
+    /* Convert Lilian → civil date (inverse of lilian_from_ymd via JDN). */
+    int32_t lilian = be_i32(input_lilian);
+    int32_t jdn = lilian + 2299160;
+    int32_t a = jdn + 32044;
+    int32_t b = (4 * a + 3) / 146097;
+    int32_t c = a - (146097 * b) / 4;
+    int32_t d = (4 * c + 3) / 1461;
+    int32_t e = c - (1461 * d) / 4;
+    int32_t m = (5 * e + 2) / 153;
+    int day = (int)(e - (153 * m + 2) / 5 + 1);
+    int month = (int)(m + 3 - 12 * (m / 10));
+    int year = (int)(100 * b + d - 4800 + m / 10);
+
+    char buf[81];
+    memset(buf, ' ', sizeof(buf));
+    if (strncmp(fmt, "YYYYMMDDHHMISS", 14) == 0) {
+        snprintf(buf, sizeof(buf), "%04d%02d%02d000000", year, month, day);
+    } else if (strncmp(fmt, "YYYYMMDD", 8) == 0) {
+        snprintf(buf, sizeof(buf), "%04d%02d%02d", year, month, day);
+    } else {
+        snprintf(buf, sizeof(buf), "%04d%02d%02d", year, month, day);
+    }
+    size_t n = strlen(buf);
+    memcpy(output_dest, buf, n);
+    if (n < 80) memset(output_dest + n, ' ', 80 - n);
+    if (fc) ceedays_set_feedback(fc, 0, 0);
+}
+
+/*
  * CEE3ABD: IBM Language Environment Abnormal Termination
  */
 void CEE3ABD(int32_t *abcode, int32_t *cleanup) {
@@ -299,8 +411,14 @@ static void mqod_queue_name(void *od, char *out, size_t cap) {
     }
 }
 
+static int32_t mq_options_from_pmo(void *pmo) {
+    /* MQPMO/MQGMO: StrucId(4) + Version(4) + Options(4) at offset 8 */
+    if (!pmo) return 0;
+    return be_i32((const unsigned char *)pmo + 8);
+}
+
 static int mq_exchange(const char *verb, int hconn, int hobj, const char *queue,
-                       const unsigned char *buf, int buflen,
+                       const unsigned char *buf, int buflen, int options,
                        int *out_cc, int *out_reason, int *out_hconn, int *out_hobj,
                        unsigned char *outbuf, int outcap, int *out_len) {
     char hex[8192] = {0};
@@ -309,8 +427,8 @@ static int mq_exchange(const char *verb, int hconn, int hobj, const char *queue,
     int n = buflen > 0 ? buflen : 0;
     if (n > 2000) n = 2000;
     if (buf && n > 0) mq_hex_encode(buf, (size_t)n, hex);
-    snprintf(req, sizeof(req), "OMFMQ|%s|%d|%d|%s|%s|%d",
-             verb ? verb : "", hconn, hobj, queue ? queue : "", hex, n);
+    snprintf(req, sizeof(req), "OMFMQ|%s|%d|%d|%s|%s|%d|%d",
+             verb ? verb : "", hconn, hobj, queue ? queue : "", hex, n, options);
     if (omf_host_exchange(req, resp, sizeof(resp)) != 0) {
         if (out_cc) *out_cc = 2;
         if (out_reason) *out_reason = 2009;
@@ -337,7 +455,7 @@ void MQCONN(char *qmgr, int32_t *hconn, int32_t *compcode, int32_t *reason) {
     if (qmgr) {
         strncpy(name, qmgr, sizeof(name) - 1);
     }
-    mq_exchange("MQCONN", 0, 0, name, NULL, 0, &cc, &rsn, &handle, NULL, NULL, 0, NULL);
+    mq_exchange("MQCONN", 0, 0, name, NULL, 0, 0, &cc, &rsn, &handle, NULL, NULL, 0, NULL);
     if (hconn) set_be_i32(hconn, handle);
     mq_set(compcode, reason, cc, rsn);
 }
@@ -345,7 +463,7 @@ void MQCONN(char *qmgr, int32_t *hconn, int32_t *compcode, int32_t *reason) {
 void MQDISC(int32_t *hconn, int32_t *compcode, int32_t *reason) {
     int cc = 2, rsn = 2009;
     int handle = hconn ? (int)be_i32(hconn) : 0;
-    mq_exchange("MQDISC", handle, 0, "", NULL, 0, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
+    mq_exchange("MQDISC", handle, 0, "", NULL, 0, 0, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
     if (cc == 0 && hconn) set_be_i32(hconn, 0);
     mq_set(compcode, reason, cc, rsn);
 }
@@ -356,7 +474,7 @@ void MQOPEN(int32_t *hconn, void *od, int32_t *options, int32_t *hobj, int32_t *
     int handle = hconn ? (int)be_i32(hconn) : 0;
     (void)options;
     mqod_queue_name(od, queue, sizeof(queue));
-    mq_exchange("MQOPEN", handle, 0, queue, NULL, 0, &cc, &rsn, NULL, &out_obj, NULL, 0, NULL);
+    mq_exchange("MQOPEN", handle, 0, queue, NULL, 0, 0, &cc, &rsn, NULL, &out_obj, NULL, 0, NULL);
     if (hobj) set_be_i32(hobj, out_obj);
     mq_set(compcode, reason, cc, rsn);
 }
@@ -366,7 +484,7 @@ void MQCLOSE(int32_t *hconn, int32_t *hobj, int32_t *options, int32_t *compcode,
     int hc = hconn ? (int)be_i32(hconn) : 0;
     int ho = hobj ? (int)be_i32(hobj) : 0;
     (void)options;
-    mq_exchange("MQCLOSE", hc, ho, "", NULL, 0, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
+    mq_exchange("MQCLOSE", hc, ho, "", NULL, 0, 0, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
     if (cc == 0 && hobj) set_be_i32(hobj, 0);
     mq_set(compcode, reason, cc, rsn);
 }
@@ -376,9 +494,9 @@ void MQPUT(int32_t *hconn, int32_t *hobj, void *md, void *pmo, int32_t *buflen, 
     int hc = hconn ? (int)be_i32(hconn) : 0;
     int ho = hobj ? (int)be_i32(hobj) : 0;
     int len = buflen ? (int)be_i32(buflen) : 0;
+    int opts = mq_options_from_pmo(pmo);
     (void)md;
-    (void)pmo;
-    mq_exchange("MQPUT", hc, ho, "", (const unsigned char *)buf, len, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
+    mq_exchange("MQPUT", hc, ho, "", (const unsigned char *)buf, len, opts, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
     mq_set(compcode, reason, cc, rsn);
 }
 
@@ -387,10 +505,10 @@ void MQPUT1(int32_t *hconn, void *od, void *md, void *pmo, int32_t *buflen, void
     int cc = 2, rsn = 2009;
     int hc = hconn ? (int)be_i32(hconn) : 0;
     int len = buflen ? (int)be_i32(buflen) : 0;
+    int opts = mq_options_from_pmo(pmo);
     (void)md;
-    (void)pmo;
     mqod_queue_name(od, queue, sizeof(queue));
-    mq_exchange("MQPUT1", hc, 0, queue, (const unsigned char *)buf, len, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
+    mq_exchange("MQPUT1", hc, 0, queue, (const unsigned char *)buf, len, opts, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
     mq_set(compcode, reason, cc, rsn);
 }
 
@@ -399,9 +517,9 @@ void MQGET(int32_t *hconn, int32_t *hobj, void *md, void *gmo, int32_t *buflen, 
     int hc = hconn ? (int)be_i32(hconn) : 0;
     int ho = hobj ? (int)be_i32(hobj) : 0;
     int cap = buflen ? (int)be_i32(buflen) : 0;
+    int opts = mq_options_from_pmo(gmo);
     (void)md;
-    (void)gmo;
-    if (mq_exchange("MQGET", hc, ho, "", NULL, 0, &cc, &rsn, NULL, NULL, (unsigned char *)buf, cap, &got) != 0) {
+    if (mq_exchange("MQGET", hc, ho, "", NULL, 0, opts, &cc, &rsn, NULL, NULL, (unsigned char *)buf, cap, &got) != 0) {
         mq_set(compcode, reason, 2, 2009);
         if (datalen) set_be_i32(datalen, 0);
         return;
@@ -410,17 +528,49 @@ void MQGET(int32_t *hconn, int32_t *hobj, void *md, void *gmo, int32_t *buflen, 
     mq_set(compcode, reason, cc, rsn);
 }
 
+void MQINQ(int32_t *hconn, int32_t *hobj, int32_t *selectorCount, void *selectors,
+           int32_t *intAttrCount, void *intAttrs, int32_t *charAttrLength,
+           void *charAttrs, int32_t *compcode, int32_t *reason) {
+    int cc = 2, rsn = 2009;
+    int hc = hconn ? (int)be_i32(hconn) : 0;
+    int ho = hobj ? (int)be_i32(hobj) : 0;
+    unsigned char depth_buf[4] = {0};
+    int got = 0;
+    int i, nsel, nattr;
+    (void)charAttrLength;
+    (void)charAttrs;
+    if (mq_exchange("MQINQ", hc, ho, "", NULL, 0, 0, &cc, &rsn, NULL, NULL, depth_buf, 4, &got) != 0) {
+        mq_set(compcode, reason, 2, 2009);
+        return;
+    }
+    /* MQIA_CURRENT_Q_DEPTH = 3 — write depth into matching intAttrs slots */
+    nsel = selectorCount ? (int)be_i32(selectorCount) : 0;
+    nattr = intAttrCount ? (int)be_i32(intAttrCount) : 0;
+    if (cc == 0 && selectors && intAttrs && nsel > 0 && nattr > 0) {
+        int32_t depth = (got >= 4) ? be_i32(depth_buf) : 0;
+        int attr_i = 0;
+        for (i = 0; i < nsel && attr_i < nattr; ++i) {
+            int32_t sel = be_i32((const unsigned char *)selectors + (size_t)i * 4);
+            if (sel == 3) { /* MQIA_CURRENT_Q_DEPTH */
+                set_be_i32((unsigned char *)intAttrs + (size_t)attr_i * 4, depth);
+                attr_i++;
+            }
+        }
+    }
+    mq_set(compcode, reason, cc, rsn);
+}
+
 void MQCMIT(int32_t *hconn, int32_t *compcode, int32_t *reason) {
     int cc = 2, rsn = 2009;
     int hc = hconn ? (int)be_i32(hconn) : 0;
-    mq_exchange("MQCMIT", hc, 0, "", NULL, 0, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
+    mq_exchange("MQCMIT", hc, 0, "", NULL, 0, 0, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
     mq_set(compcode, reason, cc, rsn);
 }
 
 void MQBACK(int32_t *hconn, int32_t *compcode, int32_t *reason) {
     int cc = 2, rsn = 2009;
     int hc = hconn ? (int)be_i32(hconn) : 0;
-    mq_exchange("MQBACK", hc, 0, "", NULL, 0, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
+    mq_exchange("MQBACK", hc, 0, "", NULL, 0, 0, &cc, &rsn, NULL, NULL, NULL, 0, NULL);
     mq_set(compcode, reason, cc, rsn);
 }
 
@@ -462,20 +612,25 @@ void CBLTDLI(char *func, char *pcb, unsigned char *io_area, char *ssa) {
     char clean_func[8] = {0};
     char seg[16] = {0};
     char key[64] = {0};
-    char hex_buf[1024] = {0};
-    char req[1400];
+    char req[2800];
     char resp[1400] = {0};
     if (func) {
         memcpy(clean_func, func, 4);
         clean_func[4] = '\0';
     }
     cbltdli_parse_ssa(ssa, seg, sizeof(seg), key, sizeof(key));
-    if (key[0]) {
-        mq_hex_encode((const unsigned char *)key, strlen(key), hex_buf);
-    } else if (io_area) {
-        mq_hex_encode(io_area, 32, hex_buf);
+    {
+        char io_hex[1024] = {0};
+        char key_hex[1024] = {0};
+        if (io_area) {
+            mq_hex_encode(io_area, 256, io_hex);
+        }
+        if (key[0]) {
+            mq_hex_encode((const unsigned char *)key, strlen(key), key_hex);
+        }
+        /* PCB index unknown from CBLTDLI mask pointer — default PCB 1 */
+        snprintf(req, sizeof(req), "OMFDLI|%s|%s|%s|1|%s", clean_func, seg, io_hex, key_hex);
     }
-    snprintf(req, sizeof(req), "OMFDLI|%s|%s|%s", clean_func, seg, hex_buf);
     if (omf_host_exchange(req, resp, sizeof(resp)) != 0) {
         cbltdli_status(pcb, "II");
         return;

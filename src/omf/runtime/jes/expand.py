@@ -27,7 +27,8 @@ def expand_job(job: JclJob, procs: Optional[Dict[str, JclProc]] = None) -> JclJo
     """Return a job whose EXEC PROC steps are expanded, or marked not-run."""
     catalog = procs or {}
     expanded = job.model_copy(deep=True)
-    job_symbols = dict(expanded.symbolics)
+    job_symbols = _resolve_symbol_table(dict(expanded.symbolics))
+    expanded.symbolics = job_symbols
     steps = []
     for step in expanded.steps:
         if step.exec_proc and not step.exec_pgm:
@@ -42,6 +43,21 @@ def expand_job(job: JclJob, procs: Optional[Dict[str, JclProc]] = None) -> JclJo
     return expanded
 
 
+def _resolve_symbol_table(symbols: Dict[str, str]) -> Dict[str, str]:
+    """Resolve nested SET values (e.g. LBNM=&CODER..M2.APP with CODER=AWS)."""
+    out = {k.upper(): v for k, v in symbols.items()}
+    for _ in range(16):
+        changed = False
+        for key, value in list(out.items()):
+            new_value = _subst(value, out)
+            if new_value != value:
+                out[key] = new_value
+                changed = True
+        if not changed:
+            break
+    return out
+
+
 def _expand_proc_step(step: JclStep, procs: Dict[str, JclProc], job_symbols: Dict[str, str]) -> list:
     proc = procs.get((step.exec_proc or "").upper())
     if proc is None:
@@ -49,9 +65,7 @@ def _expand_proc_step(step: JclStep, procs: Dict[str, JclProc], job_symbols: Dic
         step.exec_pgm = None
         step.exec_proc = None
         return [step]
-    symbols = dict(proc.defaults)
-    symbols.update(job_symbols)
-    symbols.update(step.symbolics)
+    symbols = _resolve_symbol_table({**dict(proc.defaults), **job_symbols, **step.symbolics})
     out = []
     for inner in proc.steps:
         copy = inner.model_copy(deep=True)
@@ -100,7 +114,13 @@ def _subst(value: Optional[str], symbols: Dict[str, str]) -> Optional[str]:
             return match.group(0)
         return symbols[name]
 
-    return _SYM.sub(repl, value)
+    cur = value
+    for _ in range(16):
+        nxt = _SYM.sub(repl, cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
 
 
 def _unresolved(step: JclStep) -> bool:

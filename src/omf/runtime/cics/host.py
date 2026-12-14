@@ -18,6 +18,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from omf.model.air import AIRModel
 from omf.runtime.datasets.manager import DatasetManager
 
+# OMF-CICS-FLAGS bits (translator → bridge → host).
+FLAG_READ_UPDATE = 1
+FLAG_IMPLICIT_RID = 2
+
 
 @dataclass
 class CicsInputState:
@@ -43,7 +47,11 @@ class CicsSessionState:
     last_received_data: bytes = b""
     input_state: CicsInputState = field(default_factory=CicsInputState)
     browse_cursors: Dict[str, Tuple[int, List[Tuple[str, bytes]]]] = field(default_factory=dict)
+    # Per-DSN current record after READ UPDATE (DELETE/REWRITE without RIDFLD).
+    file_records: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     sql_cursors: Dict[str, Any] = field(default_factory=dict)
+    # Internal-reader (JOBS) JCL lines until /*EOF.
+    intrdr_buffer: List[str] = field(default_factory=list)
     last_resp: int = 0
     last_resp2: int = 0
     last_abend: Optional[str] = None
@@ -51,10 +59,15 @@ class CicsSessionState:
     containers: Dict[str, bytes] = field(default_factory=dict)
     program_depth: int = 0
     pending_xctl: Optional[str] = None
+    # Async RUN TRANSID / FETCH ANY (sync-completed child model).
+    pending_run: Optional[Dict[str, str]] = None
+    completed_children: List[Dict[str, Any]] = field(default_factory=list)
+    child_seq: int = 0
     not_run: List[Dict[str, str]] = field(default_factory=list)
     ran_screens: List[str] = field(default_factory=list)
     ran_codes: List[str] = field(default_factory=list)
     ran_records: List[str] = field(default_factory=list)
+    uctranst: int = 0
 
 
 class CicsHost:
@@ -90,6 +103,9 @@ class CicsHost:
         self.sessions: Dict[str, CicsSessionState] = {}
         self._tls = threading.local()
         self._ddl_applied = False
+        # Process-lifetime cache of GnuCOBOL program modules (path → CDLL).
+        # Reloading the same .dylib/.so with RTLD_GLOBAL each request corrupts libcob heap.
+        self._cobol_modules: Dict[str, Any] = {}
         self._default_session = self._get_or_create_session("default")
         from omf.runtime.ims.dli import DliService
         from omf.runtime.mq.service import MqService
@@ -118,6 +134,70 @@ class CicsHost:
         self.last_sent_text = s.last_sent_text
         self.last_received_data = s.last_received_data
         self.browse_cursors = s.browse_cursors
+
+    @staticmethod
+    def _terminal_id_for_session(s: CicsSessionState) -> str:
+        """Stable 4-char EIBTRMID derived from session id (generic, not app-specific)."""
+        raw = (getattr(s, "session_id", None) or "T001").replace("-", "").upper()
+        if not raw:
+            return "T001"
+        # Prefer alphanumeric; fall back to T + last 3 hex chars
+        alnum = "".join(ch for ch in raw if ch.isalnum())
+        if len(alnum) >= 4:
+            return alnum[:4]
+        return ("T" + (alnum or "001"))[:4].ljust(4, "0")
+
+    def _format_cics_time_buffer(self, cmd_u: str, arg1: str, arg2: str, length: int) -> bytes:
+        """Build ASKTIME/FORMATTIME response bytes for the COBOL INTO/target buffer."""
+        from omf.runtime.encoding import pack_comp3
+
+        now = time.localtime()
+        kind = (arg1 or "").strip().upper()
+        sep = (arg2 or "").strip()[:1]
+
+        if "ASKTIME" in cmd_u:
+            # CICS ABSTIME: packed decimal milliseconds since 1900-01-01.
+            # For local verification we pack YYYYMMDDHHMMSS as COMP-3 (sufficient for FORMATTIME apps
+            # that only need ASKTIME to succeed before a separate FORMATTIME of wall-clock time).
+            stamp = int(time.strftime("%Y%m%d%H%M%S", now))
+            size = length if length and length > 0 else 8
+            return pack_comp3(stamp, size)
+
+        # FORMATTIME — ARG1 names the output form; ARG2 is the separator when applicable
+        if kind in ("MMDDYY", "DATE"):
+            s = sep if sep else "/"
+            text = time.strftime(f"%m{s}%d{s}%y", now)
+        elif kind == "DDMMYY":
+            s = sep if sep else "/"
+            text = time.strftime(f"%d{s}%m{s}%y", now)
+        elif kind == "YYMMDD":
+            s = sep if sep else "/"
+            text = time.strftime(f"%y{s}%m{s}%d", now)
+        elif kind == "YYYYMMDD":
+            s = sep if sep else "/"
+            text = time.strftime(f"%Y{s}%m{s}%d", now)
+        elif kind == "YYDDD":
+            text = time.strftime("%y%j", now)
+        elif kind == "TIME":
+            s = sep if sep else ":"
+            text = time.strftime(f"%H{s}%M{s}%S", now)
+        elif kind == "DAYOFWEEK":
+            # COBOL often expects PIC S9(1)/S9(4); return ASCII digit as text padded
+            text = str((now.tm_wday + 1) % 7 + 1)  # rough 1-7
+        elif kind == "DAYOFMONTH":
+            text = f"{now.tm_mday:02d}"
+        elif kind == "MONTHOFYEAR":
+            text = f"{now.tm_mon:02d}"
+        elif kind == "YEAR":
+            text = f"{now.tm_year:04d}"
+        else:
+            # Unknown / empty kind: return full stamp for diagnostics
+            text = time.strftime("%Y%m%d%H%M%S", now)
+
+        raw = text.encode("latin-1", errors="replace")
+        if length and length > 0:
+            return raw[:length].ljust(length, b" ")
+        return raw
 
     def start(self) -> int:
         """Starts CICS host server on background thread, returns bound port."""
@@ -170,10 +250,18 @@ class CicsHost:
                         sock.sendall((json.dumps(resp_obj) + "\n").encode("utf-8"))
                         continue
 
-                    # Native CICS/SQL bridge protocol (pipe-delimited)
+                    # Native CICS/SQL/MQ/DLI bridge protocol (pipe-delimited)
                     parts = line.split("|")
+                    cmd0 = parts[0].upper().strip() if parts else ""
+
+                    # OMFDLI wire format is 6 fields (OMFDLI|func|seg|hex|pcb|key).
+                    # Must be handled before the 7-field CICS gate or SCHD hangs on recv.
+                    if cmd0 == "OMFDLI":
+                        reply = self._handle_dli_line(parts)
+                        sock.sendall(reply.encode("latin-1"))
+                        continue
+
                     if len(parts) < 7:
-                        cmd0 = parts[0].upper().strip() if parts else ""
                         if cmd0 == "OMFSQL":
                             err_sqlca = build_sqlca_bytes(sqlcode=-904, sqlstate="58004", sqlerrmc="MALFORMED OMFSQL REQUEST")
                             reply = f"-904|0|{len(err_sqlca)}|{err_sqlca.hex().upper()}|\n"
@@ -183,7 +271,7 @@ class CicsHost:
                                 pass
                         continue
 
-                    cmd = parts[0].upper().strip()
+                    cmd = cmd0
                     arg1 = parts[1].strip()
                     arg2 = parts[2].strip()
                     flags = int(parts[3]) if parts[3] else 0
@@ -217,11 +305,6 @@ class CicsHost:
 
                     if cmd == "OMFMQ":
                         reply = self._handle_mq_line(parts)
-                        sock.sendall(reply.encode("latin-1"))
-                        continue
-
-                    if cmd == "OMFDLI":
-                        reply = self._handle_dli_line(parts)
                         sock.sendall(reply.encode("latin-1"))
                         continue
 
@@ -284,6 +367,12 @@ class CicsHost:
             "input_consumed": session.input_state.consumed,
             "input_len": len(session.input_state.data or b""),
             "input_hex_preview": (session.input_state.data or b"")[:64].hex().upper(),
+            # Mid-slice covers typical first input field after COMPANY (e.g. CUSTNO L/A/I at 72–84).
+            "input_hex_mid": (
+                (session.input_state.data or b"")[72:85].hex().upper()
+                if len(session.input_state.data or b"") >= 85
+                else ""
+            ),
         }
         payload.update(fields)
         try:
@@ -475,16 +564,23 @@ class CicsHost:
         s.last_abend = None
         s.last_message = ""
 
-        # Prepare DFHEIBLK and COMMAREA
+        # Prepare DFHEIBLK and COMMAREA (layout matches runtime/copybooks/DFHEIBLK.cpy)
+        # EIBTIME(4)+EIBDATE(4)+EIBTRNID(4)+EIBTASKN(4)+EIBTRMID(4)+DFHEIGDI(2)+
+        # EIBCPOSN(2)+EIBCALEN(2)+EIBAID(1)...
         eib = bytearray(85)
         if aid:
             eib[26] = aid[0]
         calen = len(s.commarea)
         eib[24] = (calen >> 8) & 0xFF
         eib[25] = calen & 0xFF
-        # EIBTRNID
+        # EIBTRNID at offset 8
         tid = trans_id.encode("latin-1", errors="ignore")[:4].ljust(4, b" ")
+        eib[8:12] = tid
+        # Legacy write retained for binaries compiled against older offset assumptions
         eib[14:18] = tid
+        # EIBTRMID at offset 16 — stable 4-char terminal id (session-derived)
+        term_id = self._terminal_id_for_session(s)
+        eib[16:20] = term_id.encode("latin-1", errors="ignore")[:4].ljust(4, b" ")
 
         import ctypes
 
@@ -495,7 +591,7 @@ class CicsHost:
         try:
             # Ensure bridge points to this host instance
             self._ensure_native_bridge_for_process()
-            mod = ctypes.CDLL(str(mod_file), mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+            mod = self._load_program_module(mod_file)
             fn = getattr(mod, pgm_name, None)
             if fn is None:
                 # try lowercase
@@ -562,7 +658,7 @@ class CicsHost:
         comm_len = max(len(session.commarea), 500)
         comm_buf = ctypes.create_string_buffer(session.commarea.ljust(comm_len, b"\x00"), comm_len)
         self._ensure_native_bridge_for_process()
-        mod = ctypes.CDLL(str(mod_file), mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+        mod = self._load_program_module(mod_file)
         fn = getattr(mod, pgm_name, None) or getattr(mod, pgm_name.lower(), None)
         if fn is None:
             raise RuntimeError(f"Entry point '{pgm_name}' not found in module")
@@ -604,6 +700,18 @@ class CicsHost:
             if c.is_file():
                 return c
         return None
+
+    def _load_program_module(self, mod_file: Path) -> Any:
+        """Load a GnuCOBOL program module once per process; reuse the CDLL handle."""
+        import ctypes
+
+        key = str(Path(mod_file).resolve())
+        cached = self._cobol_modules.get(key)
+        if cached is not None:
+            return cached
+        mod = ctypes.CDLL(key, mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+        self._cobol_modules[key] = mod
+        return mod
 
     def _ensure_native_bridge_for_process(self) -> None:
         """Best-effort: initialize bridge in current process to target this host."""
@@ -754,10 +862,15 @@ class CicsHost:
             key_str = self._normalize_vsam_key(dsn, key)
             record = self._read_record_with_key_fallback(dsn, key_str)
             if record is not None:
+                if flags & FLAG_READ_UPDATE:
+                    s.file_records[dsn] = {"key": key_str, "for_update": True}
+                else:
+                    s.file_records.pop(dsn, None)
                 s.last_resp, s.last_resp2 = 0, 0
                 self._cics_trace(s, event="cics.command", cmd="READ", file=arg1, dsn=dsn, key=key_str, key_len=len(key_str), resp=0, resp2=0, ret_len=len(record))
                 self._sync_legacy_aliases(s)
                 return (0, 0, len(record), record, key)
+            s.file_records.pop(dsn, None)
             s.last_resp, s.last_resp2 = 13, 0
             self._cics_trace(s, event="cics.command", cmd="READ", file=arg1, dsn=dsn, key=key_str, key_len=len(key_str), resp=13, resp2=0, ret_len=0)
             self._sync_legacy_aliases(s)
@@ -768,6 +881,7 @@ class CicsHost:
             dsn = self._resolve_cics_file_dsn(arg1)
             key_str = self._normalize_vsam_key(dsn, key) if key else None
             self.dataset_manager.write_record(dsn, data, primary_key=key_str)
+            s.file_records.pop(dsn, None)
             s.last_resp, s.last_resp2 = 0, 0
             self._sync_legacy_aliases(s)
             return (0, 0, 0, b"", b"")
@@ -775,8 +889,13 @@ class CicsHost:
         # VSAM REWRITE
         if cmd_u == "REWRITE":
             dsn = self._resolve_cics_file_dsn(arg1)
-            key_str = self._normalize_vsam_key(dsn, key) if key else None
+            key_str = self._resolve_implicit_or_wire_key(s, dsn, key, flags)
+            if not key_str:
+                s.last_resp, s.last_resp2 = 13, 0
+                self._sync_legacy_aliases(s)
+                return (13, 0, 0, b"", b"")
             self.dataset_manager.write_record(dsn, data, primary_key=key_str)
+            s.file_records.pop(dsn, None)
             s.last_resp, s.last_resp2 = 0, 0
             self._sync_legacy_aliases(s)
             return (0, 0, 0, b"", b"")
@@ -784,24 +903,55 @@ class CicsHost:
         # VSAM DELETE
         if cmd_u == "DELETE":
             dsn = self._resolve_cics_file_dsn(arg1)
-            key_str = self._normalize_vsam_key(dsn, key)
-            deleted = self.dataset_manager.delete_record(dsn, key_str)
-            if not deleted:
-                # tolerant fallback by trimmed key
-                deleted = self.dataset_manager.delete_record(dsn, key_str.rstrip(" "))
+            key_str = self._resolve_implicit_or_wire_key(s, dsn, key, flags)
+            deleted = False
+            if key_str:
+                deleted = self.dataset_manager.delete_record(dsn, key_str)
+                if not deleted:
+                    deleted = self.dataset_manager.delete_record(dsn, key_str.rstrip(" "))
             resp = 0 if deleted else 13
+            if deleted:
+                s.file_records.pop(dsn, None)
             s.last_resp, s.last_resp2 = resp, 0
+            self._cics_trace(
+                s,
+                event="cics.command",
+                cmd="DELETE",
+                file=arg1,
+                dsn=dsn,
+                key=key_str or "",
+                key_len=len(key_str or ""),
+                resp=resp,
+                resp2=0,
+            )
             self._sync_legacy_aliases(s)
             return (resp, 0, 0, b"", b"")
 
-        # VSAM STARTBR
+        # VSAM STARTBR — full ordered list + GTEQ index (supports READPREV page-up).
         if cmd_u == "STARTBR":
             dsn = self._resolve_cics_file_dsn(arg1)
             key_str = self._normalize_vsam_key(dsn, key)
-            items = self.dataset_manager.browse_records(dsn, start_key=key_str, gteq=True)
-            s.browse_cursors[dsn] = (0, items)
+            items = self.dataset_manager.browse_records(dsn)
+            idx = len(items)
+            for i, (k, _payload) in enumerate(items):
+                if k >= key_str:
+                    idx = i
+                    break
+            s.browse_cursors[dsn] = (idx, items)
             s.last_resp, s.last_resp2 = 0, 0
-            self._cics_trace(s, event="cics.command", cmd="STARTBR", file=arg1, dsn=dsn, key=key_str, key_len=len(key_str), resp=0, resp2=0, count=len(items))
+            self._cics_trace(
+                s,
+                event="cics.command",
+                cmd="STARTBR",
+                file=arg1,
+                dsn=dsn,
+                key=key_str,
+                key_len=len(key_str),
+                resp=0,
+                resp2=0,
+                count=len(items),
+                browse_idx=idx,
+            )
             self._sync_legacy_aliases(s)
             return (0, 0, 0, b"", b"")
 
@@ -855,8 +1005,17 @@ class CicsHost:
             record_text = data.decode("latin-1", errors="replace")
             tdq_res = self.air.cics_tdqueues.get(qname)
             is_inrdr = (tdq_res and getattr(tdq_res, "is_internal_reader", False)) or qname in ("JOBS", "INREADER")
-            if is_inrdr and self.jes_submit_callback:
-                self.jes_submit_callback(record_text)
+            if is_inrdr:
+                # Buffer 80-byte cards until /*EOF, then submit full JCL once.
+                line = record_text.rstrip("\r\n")
+                if len(line) > 80:
+                    line = line[:80]
+                s.intrdr_buffer.append(line)
+                if line.strip().upper().startswith("/*EOF"):
+                    jcl_text = "\n".join(s.intrdr_buffer) + "\n"
+                    s.intrdr_buffer.clear()
+                    if self.jes_submit_callback:
+                        self.jes_submit_callback(jcl_text)
             s.last_resp, s.last_resp2 = 0, 0
             self._sync_legacy_aliases(s)
             return (0, 0, 0, b"", b"")
@@ -865,8 +1024,10 @@ class CicsHost:
         if "RETURN" in cmd_u:
             if arg1:
                 s.next_transaction = arg1.strip().upper()
-            if data:
-                s.commarea = data
+            if length > 0:
+                s.commarea = data[:length]
+            else:
+                s.commarea = b""
             if not s.input_state.consumed and s.input_state.data:
                 self._invalidate_input_state(s, reason="return")
             s.last_resp, s.last_resp2 = 0, 0
@@ -881,8 +1042,10 @@ class CicsHost:
                 s.last_resp, s.last_resp2 = resp, resp2
                 self._sync_legacy_aliases(s)
                 return (resp, resp2, 0, b"", b"")
-            if data:
-                s.commarea = data
+            if length > 0:
+                s.commarea = data[:length]
+            else:
+                s.commarea = b""
             s.program_depth += 1
             if getattr(self._tls, "inbound", None) is None:
                 mod = self._resolve_program_module(arg1)
@@ -915,8 +1078,10 @@ class CicsHost:
                 self._cics_trace(s, event="cics.command", cmd="XCTL", program=self._norm_map_name(arg1), resp=resp, resp2=resp2)
                 self._sync_legacy_aliases(s)
                 return (resp, resp2, 0, b"", b"")
-            if data:
-                s.commarea = data
+            if length > 0:
+                s.commarea = data[:length]
+            else:
+                s.commarea = b""
             s.pending_xctl = arg1.strip().upper()
             s.last_resp, s.last_resp2 = 0, 0
             self._note_code(s, "0")
@@ -943,24 +1108,243 @@ class CicsHost:
             self._sync_legacy_aliases(s)
             return (0, 0, len(payload), payload, b"")
 
-        # ASKTIME / FORMATTIME
+        # RUN TRANSID: resolve CSD TRANSID→PROGRAM; return program name in BUF for
+        # COBOL dynamic CALL (mirrors LINK). RUN_END then mints CHILD token.
+        if cmd_u in ("RUN_TRANSID", "RUN"):
+            trans_id = (arg1 or "").strip().upper()
+            channel = (arg2 or "").strip().upper()
+            tx_info = (self.air.transactions or {}).get(trans_id)
+            if not tx_info:
+                self._note_not_run(s, "cics", f"RUN TRANSID {trans_id}", "TRANSIDERR")
+                s.last_resp, s.last_resp2 = 28, 0
+                self._sync_legacy_aliases(s)
+                return (28, 0, 0, b"", b"")
+            pgm_name = (tx_info.program_name or "").strip().upper()
+            resp, resp2 = self._prepare_program_transfer(s, pgm_name)
+            if resp != 0:
+                s.last_resp, s.last_resp2 = resp, resp2
+                self._sync_legacy_aliases(s)
+                return (resp, resp2, 0, b"", b"")
+            s.pending_run = {"trans_id": trans_id, "program": pgm_name, "channel": channel}
+            # CHILD buffer receives the program name so COBOL can CALL it dynamically.
+            out = pgm_name.encode("latin-1", errors="replace")[:16].ljust(16, b" ")
+            tok_len = length if length and length > 0 else 16
+            out = out[:tok_len].ljust(tok_len, b" ")
+            s.last_resp, s.last_resp2 = 0, 0
+            self._note_code(s, "0")
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(out), out, b"")
+
+        if cmd_u in ("RUN_END", "RUNEND"):
+            pending = s.pending_run
+            s.pending_run = None
+            if not pending:
+                self._note_not_run(s, "cics", "RUN_END", "no pending RUN TRANSID")
+                s.last_resp, s.last_resp2 = 16, 1
+                self._sync_legacy_aliases(s)
+                return (16, 1, 0, b"", b"")
+            s.child_seq += 1
+            token = f"C{s.child_seq:015d}"[:16]
+            channel = (pending.get("channel") or "").strip().upper()
+            s.completed_children.append(
+                {
+                    "token": token,
+                    "channel": channel,
+                    "program": pending.get("program") or "",
+                    "trans_id": pending.get("trans_id") or "",
+                }
+            )
+            out = token.encode("latin-1", errors="replace")[:16].ljust(16, b" ")
+            tok_len = length if length and length > 0 else 16
+            out = out[:tok_len].ljust(tok_len, b" ")
+            s.last_resp, s.last_resp2 = 0, 0
+            self._note_code(s, "0")
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(out), out, b"")
+
+        if cmd_u in ("FETCH_ANY", "FETCHANY"):
+            if not s.completed_children:
+                # NOSUSPEND with no ready child → NOTFINISHED / RESP2=52 (CRECUST path).
+                # Never-issued children → INVREQ / RESP2=1.
+                if s.child_seq == 0:
+                    s.last_resp, s.last_resp2 = 16, 1
+                    self._sync_legacy_aliases(s)
+                    return (16, 1, 0, b"", b"")
+                s.last_resp, s.last_resp2 = 123, 52
+                self._sync_legacy_aliases(s)
+                return (123, 52, 0, b"", b"")
+            child = s.completed_children.pop(0)
+            token = (child.get("token") or "")[:16].ljust(16, " ")
+            channel = (child.get("channel") or "")[:16].ljust(16, " ")
+            out = token.encode("latin-1", errors="replace")
+            out_key = channel.encode("latin-1", errors="replace")
+            s.last_resp, s.last_resp2 = 0, 0
+            self._note_code(s, "0")
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(out), out, out_key)
+
+        # ASKTIME / FORMATTIME — populate the caller's buffer with the requested target
         if "ASKTIME" in cmd_u or "FORMATTIME" in cmd_u:
-            now = time.localtime()
-            val = time.strftime("%Y%m%d%H%M%S", now).encode("latin-1")
-            out = val[:length] if length else b""
+            out = self._format_cics_time_buffer(cmd_u, arg1 or "", arg2 or "", length or 0)
             s.last_resp, s.last_resp2 = 0, 0
             self._sync_legacy_aliases(s)
             return (0, 0, len(out), out, b"")
 
-        # SYNCPOINT
+        # SYNCPOINT / ROLLBACK
         if "SYNCPOINT" in cmd_u:
             try:
-                self.dataset_manager.db.commit()
+                if "ROLLBACK" in cmd_u or cmd_u.endswith("RB"):
+                    self.dataset_manager.db.rollback()
+                else:
+                    self.dataset_manager.db.commit()
             except Exception:
                 pass
             s.last_resp, s.last_resp2 = 0, 0
             self._sync_legacy_aliases(s)
             return (0, 0, 0, b"", b"")
+
+        # IGNORE CONDITION - OMF RESP-mode runtime already returns RESP codes instead of abending.
+        if cmd_u == "IGNORE":
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # ABEND
+        if cmd_u == "ABEND":
+            s.last_abend = (arg1 or "ABEND").strip() or "ABEND"
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # DELAY
+        if cmd_u == "DELAY":
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # ASSIGN
+        if cmd_u == "ASSIGN":
+            field = (arg1 or "").upper().strip()
+            if field == "APPLID":
+                val = b"APPLID  "
+            elif field == "PROGRAM":
+                val = b"PROGRAM "
+            elif field == "USERID":
+                val = b"USERID "
+            elif field == "SYSID":
+                val = b"SYSID"
+            elif field == "TRANSID":
+                val = (s.active_transaction or "").encode("latin-1", errors="ignore").ljust(4, b" ")[:4]
+            elif field == "STARTCODE":
+                val = b"TD"
+            elif field == "ABCODE":
+                val = (s.last_abend or "").encode("latin-1", errors="ignore").ljust(4, b" ")[:4]
+            elif field == "FACILITY":
+                val = b"FACILITY  "
+            else:
+                self._note_not_run(s, "cics", f"ASSIGN {field}", "ASSIGN field not supported")
+                s.last_resp, s.last_resp2 = 16, 0
+                self._sync_legacy_aliases(s)
+                return (16, 0, 0, b"", b"")
+            if length and len(val) < length:
+                val = val.ljust(length, b" ")
+            if length:
+                val = val[:length]
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(val), val, b"")
+
+        # INQUIRE TERMINAL / SET TERMINAL
+        if cmd_u in ("INQ_TERMINAL", "SET_TERMINAL"):
+            if cmd_u == "SET_TERMINAL":
+                try:
+                    txt = (data or b"").decode("latin-1", errors="ignore").strip()
+                    s.uctranst = int(txt) if txt.lstrip("-+").isdigit() else getattr(s, "uctranst", 0)
+                except Exception:
+                    pass
+                s.last_resp, s.last_resp2 = 0, 0
+                self._sync_legacy_aliases(s)
+                return (0, 0, 0, b"", b"")
+            out = str(getattr(s, "uctranst", 0)).encode("latin-1")
+            if length:
+                out = out.rjust(length, b"0")[:length]
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(out), out, b"")
+
+        # SEND CONTROL
+        if cmd_u == "SEND_CONTROL":
+            s.last_sent_text = ""
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # DUMP / PUSH HANDLE / POP HANDLE
+        if cmd_u in ("DUMP", "PUSH_HANDLE", "POP_HANDLE"):
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # ENQ / DEQ
+        if cmd_u in ("ENQ", "DEQ"):
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # RETRIEVE
+        if cmd_u == "RETRIEVE":
+            s.last_resp, s.last_resp2 = 16, 0
+            self._note_not_run(s, "cics", "RETRIEVE", "no START data available")
+            self._sync_legacy_aliases(s)
+            return (16, 0, 0, b"", b"")
+
+        # READQ / DELETEQ (minimal TD/TS)
+        if cmd_u.startswith("READQ_"):
+            s.last_resp, s.last_resp2 = 20, 0
+            self._note_not_run(s, "cics", cmd_u, "queue read not available")
+            self._sync_legacy_aliases(s)
+            return (20, 0, 0, b"", b"")
+        if cmd_u.startswith("DELETEQ_"):
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, 0, b"", b"")
+
+        # BIF DEEDIT — strip edit chars; return ASCII digits only (PIC X NUMERIC-safe).
+        # Do not preserve high-zone / EBCDIC trailing bytes: those leave the field
+        # NOT NUMERIC after DEEDIT and break inquiry paths like ODCS CUSTNOI.
+        if cmd_u == "BIF_DEEDIT":
+            buf = data or b""
+            ln = length if length and length > 0 else len(buf)
+            raw = buf[:ln]
+            body = raw
+            # Treat trailing '-' / CR as sign only for digit extraction; output stays ASCII digits.
+            if body.endswith(b"-") or body.endswith(b"\r"):
+                body = body[:-1]
+            # ASCII digits, plus low-nibble of high-zone bytes (EBCDIC/zoned digit forms).
+            digit_chars: list = []
+            for ch in body:
+                if 48 <= ch <= 57:
+                    digit_chars.append(ch)
+                else:
+                    zone = (ch >> 4) & 0xF
+                    dig = ch & 0xF
+                    if zone in (0xA, 0xB, 0xC, 0xD, 0xE, 0xF) and dig <= 9:
+                        digit_chars.append(48 + dig)
+            digits = bytes(digit_chars)
+            out = digits.rjust(ln, b"0")[:ln].ljust(ln, b"0")
+            self._cics_trace(
+                s,
+                event="cics.command",
+                cmd="BIF_DEEDIT",
+                len=ln,
+                in_hex=(raw[:16].hex().upper() if raw else ""),
+                out_hex=(out[:16].hex().upper() if out else ""),
+                resp=0,
+                resp2=0,
+            )
+            s.last_resp, s.last_resp2 = 0, 0
+            self._sync_legacy_aliases(s)
+            return (0, 0, len(out), out, b"")
 
         self._note_not_run(s, "cics", cmd_u or "UNKNOWN", "unknown CICS command")
         s.last_resp, s.last_resp2 = 16, 0
@@ -973,6 +1357,25 @@ class CicsHost:
         if fres and getattr(fres, "dsname", None):
             return fres.dsname
         return fid
+
+    def _resolve_implicit_or_wire_key(
+        self,
+        s: CicsSessionState,
+        dsn: str,
+        key: bytes,
+        flags: int,
+    ) -> str:
+        """Resolve DELETE/REWRITE key: explicit RIDFLD, else READ UPDATE current record."""
+        use_implicit = bool(flags & FLAG_IMPLICIT_RID)
+        wire = self._normalize_vsam_key(dsn, key) if key else ""
+        wire_blank = not wire.strip(" \x00")
+        if use_implicit or wire_blank:
+            locked = s.file_records.get(dsn) or {}
+            if locked.get("for_update") and locked.get("key"):
+                return str(locked["key"])
+            if use_implicit:
+                return ""
+        return wire
 
     def _normalize_vsam_key(self, dsn: str, key: bytes) -> str:
         """Normalize RIDFLD/key bytes to dataset key string for lookups/writes."""
@@ -1055,6 +1458,16 @@ class CicsHost:
         candidates = {dsn_u}
         if dsn_u.endswith(".PATH"):
             candidates.add(dsn_u[:-5])
+        # DB relation (generic runtime-defined AIX/PATH)
+        try:
+            resolver = getattr(self.dataset_manager, "resolve_aix", None)
+            if resolver:
+                info = resolver(dsn_u)
+                if info and info.get("base_dsn") and info.get("key_length"):
+                    return str(info["base_dsn"]), int(info.get("key_offset") or 0), int(info.get("key_length") or 0)
+        except Exception:
+            pass
+        # AIR-discovered AIX metadata
         for ds in getattr(self.air, "datasets", {}).values():
             base_dsn = str(getattr(ds, "dsn", "") or "").upper().strip()
             for aix in (getattr(ds, "alternate_indexes", None) or []):
@@ -1155,7 +1568,14 @@ class CicsHost:
             payload = bytes.fromhex(hex_buf) if hex_buf else b""
         except Exception:
             payload = b""
-        cc, reason, out_conn, out_obj, data = self.mq_service.call(verb, hconn, hobj, queue, payload)
+        try:
+            # Protocol: OMFMQ|verb|hconn|hobj|queue|hex|buflen|options
+            options = int(parts[7]) if len(parts) > 7 and parts[7] else 0
+        except Exception:
+            options = 0
+        cc, reason, out_conn, out_obj, data = self.mq_service.call(
+            verb, hconn, hobj, queue, payload, options=options
+        )
         return f"{cc}|{reason}|{out_conn}|{out_obj}|{len(data)}|{(data or b'').hex().upper()}\n"
 
     def _handle_dli_line(self, parts: List[str]) -> str:
@@ -1163,12 +1583,35 @@ class CicsHost:
         seg = parts[2] if len(parts) > 2 else ""
         hex_buf = parts[3] if len(parts) > 3 else ""
         try:
+            pcb = int(parts[4]) if len(parts) > 4 and parts[4] else 1
+        except Exception:
+            pcb = 1
+        key_hex = parts[5] if len(parts) > 5 else ""
+        try:
             buf = bytes.fromhex(hex_buf) if hex_buf else b""
         except Exception:
             buf = b""
-        status, out = self.dli_service.call(func, seg, buf, key=buf)
+        try:
+            key = bytes.fromhex(key_hex) if key_hex else buf
+        except Exception:
+            key = buf
+        # Resolve DBD from scheduled PSB / segment membership when available
+        self._bind_dli_dbd_for_segment(seg)
+        status, out = self.dli_service.call(func, seg, buf, pcb=pcb, key=key)
         status = (status or "II")[:2].ljust(2)
         return f"{status}|{(out or b'').hex().upper()}|{len(out or b'')}\n"
+
+    def _bind_dli_dbd_for_segment(self, seg: str) -> None:
+        """Prefer a discovered DBD that contains the named segment (generic, no app hardcoding)."""
+        segment = (seg or "").strip().upper()
+        if not segment or not self.air:
+            return
+        databases = getattr(self.air, "ims_databases", None) or {}
+        for dbd_name, dbd in databases.items():
+            for s in getattr(dbd, "segments", None) or []:
+                if getattr(s, "name", "").upper() == segment:
+                    self.dli_service.dbd_name = dbd_name
+                    return
 
 
 def re_match_select(text: str) -> bool:

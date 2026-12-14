@@ -104,3 +104,69 @@ def test_ikjeft01_bind_is_explicit_compat_noop(tmp_path):
     assert res["max_return_code"] == 0
     assert any("BIND" in (s.get("program") or "") or True for s in res["steps"])
 
+
+def test_ikjeft01_pds_member_dsn_resolves_ctl_files(tmp_path):
+    """DSN=….CNTL(MEMBER) maps to unique ctl/MEMBER.ctl (no CardDemo hardcoding)."""
+    db = SQLiteProvider(tmp_path / "db2.sqlite")
+    ds_mgr = DatasetManager(db)
+    ctl = tmp_path / "ctl"
+    ctl.mkdir()
+    (ctl / "TEP.ctl").write_text(
+        "  DSN SYSTEM(DB2D)\n  RUN PROGRAM(DSNTEP4) PLAN(DSNTEP4)\n",
+        encoding="utf-8",
+    )
+    (ctl / "SQL.ctl").write_text(
+        """
+CREATE TABLE TXTYPE (
+    TR_TYPE CHAR(2) NOT NULL,
+    TR_DESCRIPTION CHAR(30),
+    PRIMARY KEY(TR_TYPE)
+);
+INSERT INTO TXTYPE (TR_TYPE, TR_DESCRIPTION)
+ SELECT '01','PURCHASE' FROM SYSIBM.SYSDUMMY1 UNION ALL
+ SELECT '02','PAYMENT'  FROM SYSIBM.SYSDUMMY1;
+COMMIT;
+""",
+        encoding="utf-8",
+    )
+    jcl = tmp_path / "SEEDJOB.jcl"
+    jcl.write_text(
+        """//SEEDJOB JOB (ACCT),'SEED',CLASS=A,MSGCLASS=H
+//RUNTEP  EXEC PGM=IKJEFT01,DYNAMNBR=20
+//SYSTSPRT DD SYSOUT=*
+//SYSTSIN  DD DSN=TEST.APP.CNTL(TEP),DISP=SHR
+//SYSIN    DD DSN=TEST.APP.CNTL(SQL),DISP=SHR
+""",
+        encoding="utf-8",
+    )
+    jobs, _ = JclParser.parse_file(str(jcl))
+    assert len(jobs) == 1
+    executor = JesJobExecutor(ds_mgr, base_dir=tmp_path)
+    res = executor.run_job(jobs[0])
+    assert res["max_return_code"] <= 4, res
+    row = db.fetchone("SELECT COUNT(*) AS C FROM TXTYPE")
+    assert row is not None
+    assert int(row["C"] if isinstance(row, dict) or hasattr(row, "keys") else row[0]) == 2
+    # PDS member inputs must not be written back as sequential catalog keys
+    assert ds_mgr.get_dataset("TEST.APP.CNTL(TEP)") is None
+    assert ds_mgr.browse_records("TEST.APP.CNTL") == []
+
+
+def test_ikjeft01_pds_member_unresolved_stays_empty(tmp_path):
+    db = SQLiteProvider(tmp_path / "db2.sqlite")
+    ds_mgr = DatasetManager(db)
+    jcl = tmp_path / "MISS.jcl"
+    jcl.write_text(
+        """//MISS JOB (ACCT),'MISS',CLASS=A,MSGCLASS=H
+//RUNTEP EXEC PGM=IKJEFT01,DYNAMNBR=20
+//SYSTSPRT DD SYSOUT=*
+//SYSTSIN  DD DSN=TEST.APP.CNTL(NOSUCH),DISP=SHR
+""",
+        encoding="utf-8",
+    )
+    jobs, _ = JclParser.parse_file(str(jcl))
+    executor = JesJobExecutor(ds_mgr, base_dir=tmp_path)
+    res = executor.run_job(jobs[0])
+    assert res["max_return_code"] >= 8
+    assert any("PDS member unresolved" in (n.get("reason") or "") for n in res.get("not_run", []))
+

@@ -138,6 +138,191 @@ class BmsParser:
         return BmsMapSet(name=mapset_name, source_file=str(file_path), maps=maps)
 
     @classmethod
+    def looks_like_symbolic_map(cls, text: str) -> bool:
+        """True when text looks like a BMS symbolic map DSECT (mapI + mapO REDEFINES)."""
+        if not text:
+            return False
+        has_input = re.search(
+            r"^\s*01\s+([A-Z0-9#@$+\-]+)\s*I\s*\.",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        if not has_input:
+            return False
+        base = has_input.group(1)
+        has_output = re.search(
+            rf"^\s*01\s+{re.escape(base)}\s*O\s+REDEFINES\s+{re.escape(base)}\s*I\s*\.",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        has_prefix = re.search(r"FILLER\s+PIC(?:TURE)?\s+X\s*\(\s*12\s*\)", text, re.IGNORECASE)
+        return bool(has_output and has_prefix)
+
+    @classmethod
+    def parse_symbolic_copybook(cls, file_path: str) -> Optional[BmsMapSet]:
+        """Parse a BMS symbolic map copybook into map/field metadata.
+
+        Derives map/field names, PIC lengths, order, and buffer layout (data offset).
+        Does **not** invent POS, INITIAL literals, or ATTRB — positions use a
+        documented sequential placeholder layout for terminal display of named values.
+        """
+        try:
+            with open(file_path, "r", encoding="latin-1") as fp:
+                text = fp.read()
+        except Exception:
+            return None
+        if not cls.looks_like_symbolic_map(text):
+            return None
+
+        mapset_name = os.path.splitext(os.path.basename(file_path))[0].upper()
+        # Prefer stem without trailing M when it matches map names (e.g. PDA001M → PDA001M).
+        input_m = re.search(
+            r"^\s*01\s+([A-Z0-9#@$+\-]+)\s*I\s*\.",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        if not input_m:
+            return None
+        map_name = input_m.group(1).upper()
+
+        # Slice the input DSECT (between 01 mapI and 01 mapO).
+        out_m = re.search(
+            rf"^\s*01\s+{re.escape(map_name)}\s*O\s+REDEFINES",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        input_region = text[input_m.end() : out_m.start()] if out_m else text[input_m.end() :]
+        output_region = text[out_m.end() :] if out_m else ""
+
+        fields, data_offset, block_overhead = cls._parse_symbolic_fields(
+            input_region, output_region
+        )
+        if not fields:
+            return None
+
+        # Sequential placeholder layout: one named field per row, column 1.
+        # Not physical 3270 POS — symbolic-only maps lack evidenced positions.
+        placeholder_fields: List[BmsField] = []
+        for idx, f in enumerate(fields):
+            row = (idx % 24) + 1
+            placeholder_fields.append(
+                BmsField(
+                    name=f["name"],
+                    line=row,
+                    column=1,
+                    length=f["length"],
+                    initial_text=None,
+                    attr_prot=False,  # ATTRB unknown; allow edit of named data fields
+                    attr_skip=False,
+                    occurs=f.get("occurs", 1),
+                    data_offset=data_offset,
+                    block_overhead=block_overhead,
+                )
+            )
+
+        bms_map = BmsMap(
+            name=map_name,
+            lines=24,
+            columns=80,
+            fields=placeholder_fields,
+            symbolic_only=True,
+            data_offset=data_offset,
+            block_overhead=block_overhead,
+        )
+        return BmsMapSet(
+            name=mapset_name,
+            source_file=str(file_path),
+            maps=[bms_map],
+            symbolic_only=True,
+        )
+
+    @classmethod
+    def _parse_symbolic_fields(
+        cls, input_region: str, output_region: str
+    ) -> Tuple[List[Dict], int, int]:
+        """Extract named fields and detect data_offset / block_overhead.
+
+        Returns (fields, data_offset, block_overhead) where:
+        - OMF overlay: data@3, overhead 5 (L+A+I+C+H)
+        - DSATTS FILLER X(2): data@5, overhead 5 (L+F+FILLER2+I)
+        - CardDemo-style FILLER X(4): data@7, overhead 7 (L+F+FILLER4+I)
+        """
+        # Input field names from *I PIC X(n) [OCCURS m]
+        input_fields: List[Dict] = []
+        for m in re.finditer(
+            r"^\s*\d{2}\s+([A-Z0-9#@$+\-]+)\s*I\s+PIC(?:TURE)?\s+X\s*\(\s*(\d+)\s*\)"
+            r"(?:\s+OCCURS\s+(\d+)\s+TIMES)?",
+            input_region,
+            re.IGNORECASE | re.MULTILINE,
+        ):
+            name = m.group(1).upper()
+            length = int(m.group(2))
+            occurs = int(m.group(3)) if m.group(3) else 1
+            input_fields.append({"name": name, "length": length, "occurs": occurs})
+
+        if not input_fields and output_region:
+            # Fall back to output *O names if input region lacked them
+            for m in re.finditer(
+                r"^\s*\d{2}\s+([A-Z0-9#@$+\-]+)\s*O\s+PIC(?:TURE)?\s+X\s*\(\s*(\d+)\s*\)"
+                r"(?:\s+OCCURS\s+(\d+)\s+TIMES)?",
+                output_region,
+                re.IGNORECASE | re.MULTILINE,
+            ):
+                name = m.group(1).upper()
+                length = int(m.group(2))
+                occurs = int(m.group(3)) if m.group(3) else 1
+                input_fields.append({"name": name, "length": length, "occurs": occurs})
+
+        def _attr_then_filler(n: int) -> str:
+            return (
+                r"(?:[A-Z0-9#@$+\-]+\s*[AF]\s+PIC(?:TURE)?\s+X|"
+                r"FILLER\s+REDEFINES\s+[A-Z0-9#@$+\-]+\s*[AF]).{0,120}?"
+                rf"FILLER\s+PIC(?:TURE)?\s+X\s*\(\s*{n}\s*\).{{0,80}}?"
+                r"[A-Z0-9#@$+\-]+\s*I\s+PIC"
+            )
+
+        # CardDemo / extended DSATTS: L+F+FILLER(4)+I
+        filler4 = bool(
+            re.search(_attr_then_filler(4), input_region, re.IGNORECASE | re.DOTALL)
+        )
+        # Classic DSATTS: L+F+FILLER(2)+I
+        filler2 = bool(
+            re.search(_attr_then_filler(2), input_region, re.IGNORECASE | re.DOTALL)
+        )
+        # Output-only hints when input filler size was not found.
+        out_hint_offset = None
+        if not filler4 and not filler2 and output_region:
+            # CardDemo: FILLER X(3) then C+P+H+V+O → input side is 7+n
+            if re.search(
+                r"FILLER\s+PIC(?:TURE)?\s+X\s*\(\s*3\s*\).{0,80}?"
+                r"[A-Z0-9#@$+\-]+\s*C\s+PIC(?:TURE)?\s+X.{0,80}?"
+                r"[A-Z0-9#@$+\-]+\s*P\s+PIC(?:TURE)?\s+X.{0,80}?"
+                r"[A-Z0-9#@$+\-]+\s*H\s+PIC(?:TURE)?\s+X.{0,80}?"
+                r"[A-Z0-9#@$+\-]+\s*V\s+PIC(?:TURE)?\s+X.{0,80}?"
+                r"[A-Z0-9#@$+\-]+\s*O\s+PIC",
+                output_region,
+                re.IGNORECASE | re.DOTALL,
+            ):
+                out_hint_offset = 7
+            elif re.search(
+                r"FILLER\s+PIC(?:TURE)?\s+X\s*\(\s*3\s*\).{0,80}?"
+                r"[A-Z0-9#@$+\-]+\s*C\s+PIC(?:TURE)?\s+X.{0,80}?"
+                r"[A-Z0-9#@$+\-]+\s*H\s+PIC(?:TURE)?\s+X.{0,80}?"
+                r"[A-Z0-9#@$+\-]+\s*O\s+PIC",
+                output_region,
+                re.IGNORECASE | re.DOTALL,
+            ):
+                out_hint_offset = 5
+
+        if filler4 or out_hint_offset == 7:
+            data_offset, block_overhead = 7, 7
+        elif filler2 or out_hint_offset == 5:
+            data_offset, block_overhead = 5, 5
+        else:
+            data_offset, block_overhead = 3, 5
+        return input_fields, data_offset, block_overhead
+
+    @classmethod
     def generate_symbolic_copybook(cls, mapset: BmsMapSet) -> str:
         """Generates standard COBOL symbolic map copybook (.cpy)."""
         lines = [

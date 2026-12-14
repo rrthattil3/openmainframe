@@ -51,6 +51,17 @@ KNOWN_VERBS = {
         "RETRIEVE",
         "INQUIRE",
         "SET",
+        "BIF",
+        "ENQ",
+        "DEQ",
+        "DUMP",
+        "PUSH",
+        "POP",
+        "FETCH",
+        "RUN",
+        "EXTRACT",
+        "GETMAIN",
+        "FREEMAIN",
     },
     "SQL": {
         "INCLUDE",
@@ -65,11 +76,13 @@ KNOWN_VERBS = {
         "UPDATE",
         "DELETE",
         "SELECT",
+        "CALL",
+        "LOCK",
     },
-    "DLI": {"SCHD", "TERM", "CHKP", "GU", "GN", "GNP", "ISRT", "REPL", "DLET"},
+    "DLI": {"SCHD", "TERM", "CHKP", "GU", "GN", "GNP", "ISRT", "REPL", "DLET", "SCHEDULE", "TERMINATE"},
 }
 
-KNOWN_MQ = {"MQCONN", "MQOPEN", "MQPUT", "MQPUT1", "MQGET", "MQCLOSE", "MQDISC", "MQCMIT", "MQBACK"}
+KNOWN_MQ = {"MQCONN", "MQOPEN", "MQPUT", "MQPUT1", "MQGET", "MQCLOSE", "MQDISC", "MQCMIT", "MQBACK", "MQINQ", "MQSET", "MQSUB", "MQSUBRQ", "MQCRTMH", "MQDLTMH"}
 
 EXEC_RE = re.compile(r"EXEC\s+(CICS|SQL|DLI)\s+(.*?)\s+END-EXEC(\.)?", re.IGNORECASE | re.DOTALL)
 MQ_CALL_RE = re.compile(r"CALL\s+['\"]([A-Z0-9]+)['\"]", re.IGNORECASE)

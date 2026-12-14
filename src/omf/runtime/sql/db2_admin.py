@@ -42,7 +42,26 @@ def run_ikjeft01_db2_admin(
         results.append(_handle_bind(text, db2_backend=db2_backend))
     if target == "DSNTIAD":
         results.append(_handle_dsntiad(sysin or "", db, db2_backend=db2_backend))
-    elif target in {"DSNTIAUL", "DSNTEP2", "DSNTEP4"}:
+    elif target in {"DSNTEP2", "DSNTEP4"}:
+        # For sqlite-runtime, DSNTEP2/4 SYSIN is the same evidenced DDL/DML path as DSNTIAD.
+        # Non-sqlite backends remain explicit unsupported (no fabricated success).
+        if db2_backend == "sqlite-runtime":
+            res = _handle_dsntiad(sysin or "", db, db2_backend=db2_backend)
+            # Relabel stdout header for diagnostics
+            stdout = (res.stdout or "").replace("DSNTIAD compatibility", f"{target} compatibility (DSNTIAD-equivalent)")
+            results.append(
+                Db2AdminResult(cc=res.cc, stdout=stdout, stderr=res.stderr, not_run=list(res.not_run))
+            )
+        else:
+            results.append(
+                Db2AdminResult(
+                    cc=8,
+                    stdout=f"IKJEFT01 DB2 utility {target} detected.\n",
+                    stderr=f"UNSUPPORTED DB2 ADMIN UTILITY: {target} is not emulated in OMF {db2_backend} mode",
+                    not_run=[{"kind": "db2-admin", "statement": target, "reason": f"{target} not emulated"}],
+                )
+            )
+    elif target == "DSNTIAUL":
         results.append(
             Db2AdminResult(
                 cc=8,
@@ -123,6 +142,16 @@ def _handle_dsntiad(sysin: str, db: Any, *, db2_backend: str) -> Db2AdminResult:
         if upper.startswith("SET CURRENT SQLID"):
             out.append(f"  SKIP: {summarize(stmt)} (z/OS SQLID setting not applicable)")
             continue
+        if upper.startswith("COMMIT") or upper.startswith("ROLLBACK"):
+            try:
+                if upper.startswith("COMMIT"):
+                    db.commit()
+                else:
+                    db.rollback()
+            except Exception:
+                pass
+            out.append(f"  OK: {summarize(stmt)}")
+            continue
 
         kind = statement_kind(stmt)
         translated, reason = translate_db2_ddl(stmt, db2_backend=db2_backend)
@@ -161,6 +190,8 @@ def _handle_dsntiad(sysin: str, db: Any, *, db2_backend: str) -> Db2AdminResult:
 
 def split_sql_statements(sysin: str) -> List[str]:
     text = (sysin or "").replace("\r\n", "\n")
+    # Strip /* ... */ block comments (common in DB2 ctl members)
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
     # Remove SQL line comments
     cleaned: List[str] = []
     for line in text.splitlines():
@@ -233,6 +264,12 @@ def translate_db2_ddl(stmt: str, *, db2_backend: str) -> Tuple[Optional[str], Op
         return None, {"level": "compat", "reason": f"z/OS DB2 physical object not required in {db2_backend}"}
     if upper.startswith("GRANT ") or upper.startswith("REVOKE "):
         return None, {"level": "compat", "reason": f"authorization statement not enforced in {db2_backend}"}
+    # Referential ALTER ... FOREIGN KEY is not applied in sqlite-runtime (schema already created)
+    if re.match(r"ALTER\s+TABLE\b", upper) and "FOREIGN KEY" in upper:
+        return None, {
+            "level": "compat",
+            "reason": f"FOREIGN KEY alter not enforced in {db2_backend}",
+        }
     if upper.startswith("COMMIT") or upper.startswith("ROLLBACK"):
         return stmt.strip().rstrip(";"), None
 
@@ -401,8 +438,17 @@ def normalize_table_name(name: str) -> str:
     return raw
 
 
+_SYSDUMMY_RE = re.compile(
+    r"\bFROM\s+(?:SYSIBM\.)?SYSDUMMY1\b(?:\s+(?!FETCH\b|WHERE\b|ORDER\b|GROUP\b|HAVING\b|FOR\b|UNION\b|WITH\b|LIMIT\b)\w+)?",
+    re.IGNORECASE,
+)
+
+
 def _normalize_sql(stmt: str) -> str:
     s = stmt.strip().rstrip(";")
+    # DB2 dummy table → SQLite-compatible subselect (same idiom as runtime SQL engine)
+    if _SYSDUMMY_RE.search(s):
+        s = _SYSDUMMY_RE.sub("FROM (SELECT 1 AS IBMREQD) AS SYSDUMMY1", s)
     # strip schema qualifier in common table positions
     s = re.sub(
         r"\b(FROM|JOIN|UPDATE|INTO|TABLE)\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b",

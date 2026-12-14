@@ -6,11 +6,12 @@ Unsupported syntax returns an explicit non-success SQLCODE. Success is never fab
 from __future__ import annotations
 
 import re
+import struct
 from typing import Any, Dict, List, Optional, Tuple
 
 
 SLOT = 32
-MAX_SLOTS = 8
+MAX_SLOTS = 32
 META_RE = re.compile(r"^/\*OMFMETA\s+in=(\d+)\s+out=(\d+)\*/\s*", re.IGNORECASE)
 HOST_HEX_RE = re.compile(r"/\*OMFH:([0-9A-Fa-f]*)\*/")
 DECLARE_RE = re.compile(
@@ -42,7 +43,23 @@ def pack_slots(values: List[Any], count: Optional[int] = None) -> bytes:
 
 
 def slot_text(slot: bytes) -> str:
-    return slot.decode("latin-1", errors="replace").rstrip()
+    """Decode one 32-byte host slot.
+
+    DCLGEN VARCHAR groups MOVE as big-endian S9(4) COMP LEN + TEXT. Detect that
+    layout when LEN is a plausible payload size; otherwise treat as flat CHAR.
+    When LEN exceeds the slot payload (e.g. PIC X(50) group into 32 bytes),
+    take min(LEN, SLOT-2) of the following text instead of decoding the NUL prefix.
+    """
+    raw = slot or b""
+    if len(raw) >= 2:
+        length = struct.unpack(">h", raw[:2])[0]
+        if 0 <= length <= SLOT - 2:
+            return raw[2 : 2 + length].decode("latin-1", errors="replace")
+        # Truncated VARCHAR: high byte 0, LEN in 1..255 but larger than slot text.
+        if raw[0] == 0 and 1 <= length <= 255:
+            avail = min(length, SLOT - 2, len(raw) - 2)
+            return raw[2 : 2 + avail].decode("latin-1", errors="replace")
+    return raw.decode("latin-1", errors="replace").rstrip()
 
 
 class SqlRuntime:
@@ -79,6 +96,11 @@ class SqlRuntime:
         if op_u in ("ROLLBACK",):
             db.rollback()
             return 0, "00000", "", 0, hosts or b""
+        if op_u == "LOCK":
+            # SQLite has no LOCK TABLE; treat as accepted deterministic no-op.
+            return 0, "00000", "", 0, hosts or b""
+        if op_u == "CALL":
+            return self._exec_call(db, sql_text, hosts, in_count, out_count)
         if op_u == "UNSUPPORTED":
             return -904, "0A000", "UNSUPPORTED SQL OP", 0, hosts or b""
         if op_u == "DECLARE":
@@ -162,6 +184,38 @@ class SqlRuntime:
         entry["pos"] = 0
         return 0, "00000", "", 0, b""
 
+    def _exec_call(
+        self,
+        db: Any,
+        sql_text: str,
+        hosts: bytes,
+        in_count: int,
+        out_count: int,
+    ) -> Tuple[int, str, str, int, bytes]:
+        """Execute a stored-procedure CALL via a registered Python/SQL routine.
+
+        Supported deterministic form: CALL name(:in..., :out...) where `name` is a
+        known routine implemented by OMF runtime (currently none app-specific) or
+        where a same-named executable module is not a DB concern. For unknown
+        procedures we return a clear non-success SQLCODE (-471) rather than
+        fabricating success.
+        """
+        m = re.search(r"\bCALL\s+([A-Z0-9_]+)", sql_text or "", re.IGNORECASE)
+        name = m.group(1).upper() if m else ""
+        # Allow runtime-registered procedures on db object.
+        registry = getattr(db, "procedures", None)
+        if isinstance(registry, dict) and name in registry:
+            fn = registry[name]
+            in_vals = _split_host_values(hosts, in_count) if in_count else []
+            try:
+                out_vals = fn(in_vals, out_count)
+            except Exception as exc:
+                return -471, "55001", str(exc)[:70], 0, hosts or b""
+            packed = _pack_host_values(out_vals or [], out_count)
+            return 0, "00000", "", 0, packed
+        # No registered procedure: explicit non-success.
+        return -471, "55001", f"PROC {name} NOT SUPPORTED"[:70], 0, hosts or b""
+
     def _exec_dml(
         self,
         db: Any,
@@ -241,15 +295,19 @@ def _normalize_db2_sql(sql_text: str) -> str:
         sql,
         flags=re.IGNORECASE,
     )
+    # Strip stray COBOL sequence numbers left on END-EXEC / card edges (all DML).
+    # Must run before FETCH FIRST -> LIMIT so we do not strip the LIMIT count.
+    sql = re.sub(r"\s+\d{4,8}\s*$", "", sql)
+    # DB2 cursor ornaments SQLite rejects (INQACCCU ACC-CURSOR, etc.).
+    sql = re.sub(r"\bFOR\s+FETCH\s+ONLY\b", "", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bWITH\s+HOLD\b", "", sql, flags=re.IGNORECASE)
     # DB2 FETCH FIRST n ROWS ONLY -> SQLite LIMIT n.
     m = _FETCH_FIRST_RE.search(sql)
     if m:
         limit = m.group(1)
         sql = _FETCH_FIRST_RE.sub("", sql).rstrip().rstrip(";")
-        # Strip stray COBOL sequence numbers left by preprocessing artifacts.
-        sql = re.sub(r"\s+\d{4,8}\s*$", "", sql)
         sql = f"{sql} LIMIT {limit}"
-    return sql
+    return sql.strip()
 
 
 def _cursor_name(sql_text: str) -> str:

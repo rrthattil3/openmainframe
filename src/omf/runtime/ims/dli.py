@@ -14,6 +14,7 @@ class DliService:
         self.db = db
         self.dbd_name = dbd_name or "OMFDLI"
         self.position: Dict[int, Dict[str, Any]] = {}
+        self._scheduled_psb: str = ""
 
     def call(
         self,
@@ -24,12 +25,20 @@ class DliService:
         parent_seg: str = "",
         key: bytes = b"",
     ) -> Tuple[str, bytes]:
-        verb = (func or "").strip().upper()[:4]
+        raw = (func or "").strip().upper()
+        verb = raw[:4]
+        # Hold-form aliases (GHU/GHN/GHNP) when called via CBLTDLI without translator
+        if raw in ("GHU", "GHN", "GHNP"):
+            verb = {"GHU": "GU", "GHN": "GN", "GHNP": "GNP"}[raw]
         segment = (seg or "").strip().upper()[:8]
-        key_buf = key if key else buf
+        key_buf = key if key else b""
         if verb in ("SCHD", "TERM", "CHKP"):
+            if verb == "SCHD" and key_buf:
+                # Evidenced PSB name stored in key for diagnostics / future PCB binding
+                self._scheduled_psb = _key_text(key_buf)
             if verb == "TERM":
                 self.position.pop(pcb, None)
+                self._scheduled_psb = ""
             return "  ", buf or b""
         if verb == "GU":
             return self._get_unique(pcb, segment, buf, key_buf)

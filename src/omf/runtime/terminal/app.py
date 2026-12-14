@@ -35,8 +35,11 @@ class Terminal3270Display(Static):
         self.screen_buf = screen_buf
 
     def update_screen(self) -> None:
+        # Plain 24x80 text — do not wrap in markdown fences (Textual would show ``` literally).
         text = self.screen_buf.render_text()
-        self.update(f"```\n{text}\n```")
+        # Escape Textual markup so map content like [ or ] is not interpreted.
+        safe = text.replace("[", "\\[")
+        self.update(safe)
 
 
 class CicsTerminalClient:
@@ -71,6 +74,28 @@ class CicsTerminalClient:
         db = get_database_provider(self.config.database, base_dir=self.base_dir, db_path=db_path)
         ds_mgr = DatasetManager(db)
         build_dir = ConfigManager.resolve_path(self.base_dir, self.config.paths.build)
+        from omf.discovery.jcl.parser import JclParser
+        from omf.runtime.jes.executor import JesJobExecutor
+        from omf.runtime.jes.spool import format_job_result_sysout
+
+        spool_dir = ConfigManager.resolve_path(self.base_dir, self.config.paths.spool)
+        jes_executor = JesJobExecutor(
+            ds_mgr,
+            air=self.air,
+            base_dir=self.base_dir,
+            build_dir=build_dir,
+            spool_dir=spool_dir,
+        )
+
+        def _submit_intrdr_jcl(jcl_text: str) -> None:
+            text = (jcl_text or "").strip("\n")
+            if not text.strip():
+                return
+            jobs, _procs = JclParser.parse_text(text, source_name="<JOBS>")
+            for job in jobs:
+                res = jes_executor.run_job(job)
+                print(format_job_result_sysout(res), flush=True)
+
         self._embedded_host = CicsHost(
             self.air,
             ds_mgr,
@@ -79,6 +104,7 @@ class CicsTerminalClient:
             build_dir=build_dir,
             base_dir=self.base_dir,
             config=self.config,
+            jes_submit_callback=_submit_intrdr_jcl,
         )
         bound = self._embedded_host.start()
         self.port = bound
@@ -229,6 +255,7 @@ class Terminal3270App(App):
         self.current_bms_map: Optional[BmsMap] = None
         self.current_field_index: int = 0
         self.field_input_values: Dict[str, str] = {}
+        self.last_sent_map_data: bytes = b""
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -270,7 +297,12 @@ class Terminal3270App(App):
 
     def _build_receive_buffer(self) -> bytes:
         if self.current_bms_map:
-            return self.screen_buf.pack_input_buffer(self.current_bms_map, self.field_input_values)
+            template = getattr(self, "last_sent_map_data", None) or None
+            return self.screen_buf.pack_input_buffer(
+                self.current_bms_map,
+                self.field_input_values,
+                template=template,
+            )
         return b""
 
     def _keymap_legend(self) -> str:
@@ -462,10 +494,18 @@ class Terminal3270App(App):
         matched_map = self._find_map(sent_map, sent_mapset)
         if matched_map:
             self.current_bms_map = matched_map
+            self.last_sent_map_data = sent_data
             self.screen_buf.load_bms_map(matched_map, sent_data)
             self._reset_field_state()
+            # Seed displayed values so FSET/select chars survive confirm without retype
+            for field in self.screen_buf.editable_fields:
+                name = field.get("name")
+                shown = (field.get("value") or "").rstrip()
+                if name and shown and name not in self.field_input_values:
+                    self.field_input_values[name] = shown
         else:
             self.current_bms_map = None
+            self.last_sent_map_data = b""
             self.screen_buf.clear()
             if sent_text:
                 for i, line in enumerate(str(sent_text).splitlines()[:24]):
@@ -516,6 +556,43 @@ class Terminal3270App(App):
         except Exception:
             pass
 
+    def _fallback_input_field_name(self) -> Optional[str]:
+        """BMS name for typed Input when editable_fields is empty (e.g. attr/runtime mismatch).
+
+        Prefer the first named unprotected, non-ASKIP field on the active map.
+        """
+        if not self.current_bms_map:
+            return None
+        for f in self.current_bms_map.fields:
+            name = getattr(f, "name", None)
+            if not name:
+                continue
+            if bool(getattr(f, "attr_prot", False)) or bool(getattr(f, "attr_skip", False)):
+                continue
+            return str(name)
+        return None
+
+    def _capture_input_widget_to_field(self, val: Optional[str] = None) -> None:
+        """Store the Input widget value into field_input_values for the active map field."""
+        if not self.current_bms_map:
+            return
+        if val is None:
+            try:
+                val = self.query_one("#main-input", Input).value
+            except Exception:
+                return
+        fields = self.screen_buf.editable_fields or []
+        name: Optional[str] = None
+        if fields:
+            idx = self.current_field_index
+            if idx < 0 or idx >= len(fields):
+                idx = 0
+            name = fields[idx].get("name")
+        if not name:
+            name = self._fallback_input_field_name()
+        if name:
+            self.field_input_values[name] = val if val is not None else ""
+
     def action_submit_enter(self) -> None:
         inp_widget = self.query_one("#main-input", Input)
         val = inp_widget.value
@@ -527,13 +604,8 @@ class Terminal3270App(App):
             self._execute_transaction(self.current_trans, aid=b"\x7d")
             return
 
-        fields = self.screen_buf.editable_fields if self.current_bms_map else []
-        if fields:
-            field = fields[self.current_field_index]
-            name = field.get("name")
-            if name:
-                self.field_input_values[name] = val
-            # Submit on Enter (AID) after capturing current field value
+        # Always capture typed Input into the active map field before packing RECEIVE.
+        self._capture_input_widget_to_field(val)
         inp_widget.value = ""
         self._execute_transaction(self.current_trans, aid=b"\x7d")
         self._sync_input_for_current_field(update_status=False)
@@ -569,16 +641,7 @@ class Terminal3270App(App):
         self._sync_input_for_current_field()
 
     def _submit_with_aid(self, aid: bytes) -> None:
-        fields = self.screen_buf.editable_fields if self.current_bms_map else []
-        if fields:
-            try:
-                inp_widget = self.query_one("#main-input", Input)
-                field = fields[self.current_field_index]
-                name = field.get("name")
-                if name:
-                    self.field_input_values[name] = inp_widget.value
-            except Exception:
-                pass
+        self._capture_input_widget_to_field()
         self._execute_transaction(self.current_trans, aid=aid)
         try:
             self.query_one("#main-input", Input).value = ""

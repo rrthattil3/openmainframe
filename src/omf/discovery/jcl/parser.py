@@ -17,12 +17,25 @@ class JclParser:
     }
 
     @classmethod
+    def parse_text(cls, text: str, source_name: str = "<inline>") -> Tuple[List[JclJob], List[JclProc]]:
+        """Parse JCL from an in-memory string (CICS internal-reader / JOBS TDQ)."""
+        raw_lines = (text or "").splitlines(keepends=True)
+        if raw_lines and not raw_lines[-1].endswith(("\n", "\r")):
+            # splitlines(keepends=True) already preserves endings when present
+            pass
+        return cls._parse_lines(raw_lines, source_name)
+
+    @classmethod
     def parse_file(cls, file_path: str) -> Tuple[List[JclJob], List[JclProc]]:
         try:
             with open(file_path, "r", encoding="latin-1") as fp:
                 raw_lines = fp.readlines()
         except Exception:
             return [], []
+        return cls._parse_lines(raw_lines, file_path)
+
+    @classmethod
+    def _parse_lines(cls, raw_lines: List[str], file_path: str) -> Tuple[List[JclJob], List[JclProc]]:
 
         # Join continuations: a JCL line ending with a comma followed by next line starting with // and spaces
         logical_lines: List[str] = []
@@ -173,7 +186,12 @@ class JclParser:
                 is_instream = bool(re.search(r"(?:^|\s)(\*|DATA)(?:\s|$|,)", dd_body, re.IGNORECASE))
 
                 dsn = None
-                dsn_m = re.search(r"\b(?:DSN|DSNAME)=([A-Z0-9#@\$\.\+\-\(\)]+)", dd_body, re.IGNORECASE)
+                # Allow & for JCL symbolics (e.g. DSN=&LBNM..CNTL(MEMBER))
+                dsn_m = re.search(
+                    r"\b(?:DSN|DSNAME)=([A-Z0-9#@$&\.\+\-\(\)]+)",
+                    dd_body,
+                    re.IGNORECASE,
+                )
                 if dsn_m:
                     dsn = dsn_m.group(1).upper()
 
