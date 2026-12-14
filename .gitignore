@@ -29,3 +29,4 @@ apps/*
 omf.toml
 *.sh
 specs/*
+*.egg-info/
