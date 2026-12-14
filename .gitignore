@@ -26,3 +26,6 @@ dist/
 app/*
 apps/*
 .omf/*
+omf.toml
+*.sh
+specs/*
