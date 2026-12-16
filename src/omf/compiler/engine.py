@@ -22,6 +22,11 @@ from omf.preproc.gnucobol import select_mechanism
 from omf.transform.format import FormatNormalizer
 from omf.transform.sql import SqlTranslator
 
+# OS/VS COBOL "VALUE ARE" noise-word handling (see BuildEngine._fix_value_are).
+_VALUE_ARE_SAME_LINE = re.compile(r"(?i)(\bVALUE\s+)ARE\b")
+_VALUE_AT_EOL = re.compile(r"(?i)\bVALUE\s*$")
+_ARE_AT_BOL = re.compile(r"(?i)^(\s*)ARE\b")
+
 
 class BuildEngine:
     """Orchestrates source normalization, translation, copybook staging, and GnuCOBOL compilation."""
@@ -535,8 +540,10 @@ class BuildEngine:
         - Add missing period after PROGRAM-ID. <name> when a division follows.
         - Relocate RECORD KEY names that are only defined by a WORKING-STORAGE COPY
           into the FD record layout (compiler-scoping fix; no key-length guessing).
+        - Accept the OS/VS COBOL ``VALUE ARE`` form (GnuCOBOL only takes ``VALUES ARE``).
         """
         fixed = self._strip_leading_control_cards(code)
+        fixed = self._fix_value_are(fixed)
         fixed = self._fix_missing_program_id_period(fixed)
         fixed = self._fix_indexed_record_key_scope(fixed)
         return fixed
@@ -655,6 +662,41 @@ class BuildEngine:
                 continue
             break
         return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "") if changed else code
+
+    @staticmethod
+    def _fix_value_are(code: str) -> str:
+        """Blank the noise word in ``VALUE ARE lit ...`` (OS/VS COBOL form).
+
+        IBM accepts ``VALUE ARE`` as a synonym for ``VALUES ARE``; GnuCOBOL rejects
+        it with "unexpected ARE". ``ARE`` is an optional noise word, so replacing it
+        with spaces keeps the meaning and every column position (fixed format).
+        Comment lines (indicator ``*`` or ``/``) are left alone.
+        """
+        if not re.search(r"(?i)\bARE\b", code or ""):
+            return code
+
+        def is_comment(line: str) -> bool:
+            return len(line) >= 7 and line[6] in "*/"
+
+        lines = code.splitlines()
+        changed = False
+        prev_value_eol = False
+        for idx, line in enumerate(lines):
+            if is_comment(line) or not line.strip():
+                continue
+            area = line[7:] if len(line) > 7 else ""
+            head = line[:7]
+            blank = lambda m: m.group(1) + "   "  # noqa: E731
+            new_area = _VALUE_ARE_SAME_LINE.sub(blank, area)
+            if prev_value_eol:
+                new_area = _ARE_AT_BOL.sub(blank, new_area)
+            if new_area != area:
+                lines[idx] = head + new_area
+                changed = True
+            prev_value_eol = bool(_VALUE_AT_EOL.search(new_area))
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if code.endswith("\n") else "")
 
     @staticmethod
     def _fix_missing_program_id_period(code: str) -> str:
