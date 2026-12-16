@@ -320,38 +320,57 @@ class DiscoveryEngine:
         # 10. External Routines & MQ Queues
         # Discover MQ queue resources from CSD TDQUEUE/queue definitions and explicit mappings only.
         # (Do not inject application-specific default queue names.)
+        from omf.runtime.assembler_registry import resolve_binding
+
+        asm_sources_by_name: Dict[str, str] = {}
+        for rel, info in (air.source_files or {}).items():
+            ftype = (getattr(info, "file_type", "") or "").lower()
+            ext = Path(rel).suffix.lower()
+            if ftype == "assembler" or ext in (".asm", ".mac"):
+                asm_sources_by_name.setdefault(Path(rel).stem.upper(), rel)
+
         for prog in air.programs.values():
             for call in prog.calls:
                 target = (call.target_program or "").upper()
                 if not target:
                     continue
-                # Register commonly-adapted system/environment routines when referenced
-                if target in (
-                    "MVSWAIT",
-                    "COBDATFT",
-                    "CEEDAYS",
-                    "CEELOCT",
-                    "CEEGMT",
-                    "CEEDATM",
-                    "CEE3ABD",
-                    "CBLTDLI",
-                ):
-                    if target not in air.external_routines:
-                        routine_type = (
-                            "system_utility"
-                            if target in ("CEEDAYS", "CEELOCT", "CEEGMT", "CEEDATM", "CEE3ABD")
-                            else "assembler"
-                        )
-                        if target == "CBLTDLI":
-                            routine_type = "ims_dli"
+                if target in (air.programs or {}):
+                    continue
+
+                binding = resolve_binding(target, target_profile="host-gnucobol")
+                asm_source = asm_sources_by_name.get(target)
+                if binding is None and asm_source is None:
+                    continue
+
+                if target not in air.external_routines:
+                    if binding is not None:
+                        routine_type = binding.routine_type
+                        adapter_available = binding.kind == "native_adapter"
                         air.external_routines[target] = ExternalRoutine(
                             name=target,
                             routine_type=routine_type,
                             called_by_programs=[],
-                            adapter_available=True,
+                            adapter_available=adapter_available,
+                            target_profile=binding.target_profile,
+                            executor=binding.kind,
+                            source_file=asm_source,
+                            evidence=list(binding.evidence),
+                            contract=binding.contract,
                         )
-                    if prog.program_id not in air.external_routines[target].called_by_programs:
-                        air.external_routines[target].called_by_programs.append(prog.program_id)
+                    else:
+                        air.external_routines[target] = ExternalRoutine(
+                            name=target,
+                            routine_type="assembler",
+                            called_by_programs=[],
+                            adapter_available=False,
+                            target_profile="host-gnucobol",
+                            executor="",
+                            source_file=asm_source,
+                            evidence=[asm_source] if asm_source else [],
+                            contract="No host assembler adapter binding registered.",
+                        )
+                if prog.program_id not in air.external_routines[target].called_by_programs:
+                    air.external_routines[target].called_by_programs.append(prog.program_id)
 
         # 10b. Optional: extract evidenced MQ queue name string literals from COBOL
         # (still does not invent QMGR names).

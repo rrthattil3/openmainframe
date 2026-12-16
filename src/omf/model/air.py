@@ -258,6 +258,11 @@ class ExternalRoutine(BaseModel):
     routine_type: str  # assembler, c_subroutine, language_environment, system_utility
     called_by_programs: List[str] = Field(default_factory=list)
     adapter_available: bool = True
+    target_profile: str = "host-gnucobol"
+    executor: str = ""  # e.g. native_adapter
+    source_file: Optional[str] = None
+    evidence: List[str] = Field(default_factory=list)
+    contract: str = ""
 
 
 class AIRModel(BaseModel):

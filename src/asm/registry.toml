@@ -1,0 +1,31 @@
+# Custom assembler adapter registry (host target).
+# Missing file = no custom adapters (not an error).
+# Add entries for app-supplied/evidenced assembler routines as needed.
+
+[[adapters]]
+name = "MVSWAIT"
+target_profile = "host-gnucobol"
+kind = "native_adapter"
+symbol = "MVSWAIT"
+impl = "src/asm/MVSWAIT.c"
+routine_type = "assembler"
+contract = "Wait/delay for PIC S9(8) COMP hundredths-of-second (STIMER WAIT semantics)."
+evidence = [
+  "apps/app-a/app/asm/MVSWAIT.asm",
+  "apps/app-a/app/maclib/ASMWAIT.mac",
+  "apps/app-a/app/cbl/COBSWAIT.cbl",
+]
+
+[[adapters]]
+name = "COBDATFT"
+target_profile = "host-gnucobol"
+kind = "native_adapter"
+symbol = "COBDATFT"
+impl = "src/asm/COBDATFT.c"
+routine_type = "assembler"
+contract = "Date conversion over CODATECN-REC (YYYYMMDD <-> YYYY-MM-DD) per CODATECN DSECT/copybook."
+evidence = [
+  "apps/app-a/app/asm/COBDATFT.asm",
+  "apps/app-a/app/maclib/COCDATFT.mac",
+  "apps/app-a/app/cbl/CBACT01C.cbl",
+]
