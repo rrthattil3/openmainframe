@@ -461,6 +461,9 @@ class JesJobExecutor:
             return None
         if pgm in (self.air.programs or {}):
             return None
+
+        asm_source = None
+        is_assembler = False
         for info in (self.air.source_files or {}).values():
             rel = getattr(info, "relative_path", "") or ""
             if Path(rel).stem.upper() != pgm:
@@ -470,5 +473,36 @@ class JesJobExecutor:
             if ext in (".pli", ".pl1") or ftype == "pli":
                 return f"{pgm} is PL/I and was not run"
             if ext in (".asm", ".mac") or ftype == "assembler":
-                return f"{pgm} is assembler and was not run"
-        return None
+                is_assembler = True
+                asm_source = rel
+                break
+
+        if not is_assembler:
+            # Also catch registry-known assembler routines referenced as PGM with no source file match.
+            try:
+                from omf.runtime.assembler_registry import resolve_binding
+
+                binding = resolve_binding(pgm, target_profile="host-gnucobol")
+            except Exception:
+                binding = None
+            if binding is not None and binding.routine_type == "assembler" and binding.kind == "native_adapter":
+                return (
+                    f"{pgm} is an assembler routine with a host CALL adapter but is not a runnable "
+                    f"JCL step entrypoint on host-gnucobol"
+                )
+            return None
+
+        try:
+            from omf.runtime.assembler_registry import resolve_binding
+
+            binding = resolve_binding(pgm, target_profile="host-gnucobol")
+        except Exception:
+            binding = None
+
+        source_note = f" (source: {asm_source})" if asm_source else ""
+        if binding is None or binding.kind != "native_adapter":
+            return f"{pgm} is assembler; no host executor bound for target 'host-gnucobol'{source_note}"
+        return (
+            f"{pgm} is an assembler routine with a host CALL adapter but is not a runnable "
+            f"JCL step entrypoint on host-gnucobol{source_note}"
+        )

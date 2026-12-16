@@ -901,7 +901,10 @@ class BuildEngine:
         shutil.move(str(staging_build), str(self.build_dir))
 
     def _build_native_bridge(self, target_build_dir: Path) -> Path:
-        """Compiles C bridge and system services into a shared library."""
+        """Compiles C bridge and registry-listed host assembler adapters."""
+        from omf.runtime.assembler_registry import list_bindings
+
+        target_build_dir.mkdir(parents=True, exist_ok=True)
         native_dir = Path(__file__).parent.parent / "native"
         bridge_c = native_dir / "cics_bridge.c"
         sys_c = native_dir / "system_services.c"
@@ -930,40 +933,48 @@ class BuildEngine:
             # Best effort: keep build going; runtime may still work if a compatible prebuilt lib exists
             pass
 
-        dsntiac_c = native_dir / "dsntiac.c"
-        if dsntiac_c.exists():
-            dsntiac_out = target_build_dir / ("DSNTIAC.dylib" if sysname == "darwin" else "DSNTIAC.so")
-            dsntiac_cmd = [cc, "-shared", "-fPIC", "-O2", str(dsntiac_c), "-o", str(dsntiac_out)]
+        repo_root = Path(__file__).resolve().parents[3]
+        mod_suffix = ".dylib" if sysname == "darwin" else ".so"
+        for binding in list_bindings(target_profile="host-gnucobol", repo_root=repo_root):
+            if not binding.build or binding.kind != "native_adapter":
+                continue
+            if not binding.impl:
+                raise RuntimeError(
+                    f"Assembler adapter '{binding.name}' has no implementation path (impl) in registry"
+                )
+            impl_path = (repo_root / binding.impl).resolve()
+            if not impl_path.exists():
+                raise RuntimeError(
+                    f"Assembler adapter '{binding.name}' implementation not found: {impl_path}"
+                )
+            extra_paths: List[Path] = []
+            for extra in binding.extra_sources:
+                extra_path = (repo_root / extra).resolve()
+                if not extra_path.exists():
+                    raise RuntimeError(
+                        f"Assembler adapter '{binding.name}' extra source not found: {extra_path}"
+                    )
+                extra_paths.append(extra_path)
+
+            out_mod = target_build_dir / f"{binding.symbol or binding.name}{mod_suffix}"
+            mod_cmd = [cc, "-shared", "-fPIC", "-O2", str(impl_path)] + [str(p) for p in extra_paths] + ["-o", str(out_mod)]
             try:
-                subprocess.run(dsntiac_cmd, check=True, capture_output=True)
-            except Exception:
-                pass
+                subprocess.run(mod_cmd, check=True, capture_output=True)
+            except subprocess.CalledProcessError as e:
+                stderr = (e.stderr or b"").decode("utf-8", errors="replace")
+                raise RuntimeError(
+                    f"Failed to build assembler adapter '{binding.name}' from {impl_path}: {stderr.strip()}"
+                ) from e
+
             # GnuCOBOL CALL may look for .so or .dylib depending on platform/build.
             if sysname == "darwin":
-                alt = target_build_dir / "DSNTIAC.so"
+                alt = target_build_dir / f"{binding.symbol or binding.name}.so"
+            else:
+                alt = None
+            if alt is not None:
                 try:
                     if not alt.exists():
-                        shutil.copy2(dsntiac_out, alt)
-                except Exception:
-                    pass
-
-        # LE date/time CALL targets: GnuCOBOL resolves CALL 'CEEGMT' via a module
-        # named CEEGMT(.so/.dylib). Build shared modules from system_services.c
-        # plus a stub host exchange so MQ symbols in that file do not block linking.
-        le_stub = native_dir / "le_stub_host.c"
-        le_suffix = ".dylib" if sysname == "darwin" else ".so"
-        for le_name in ("CEEDAYS", "CEELOCT", "CEEGMT", "CEEDATM", "CEE3ABD", "MVSWAIT", "COBDATFT"):
-            le_out = target_build_dir / f"{le_name}{le_suffix}"
-            le_cmd = [cc, "-shared", "-fPIC", "-O2", str(sys_c), str(le_stub), "-o", str(le_out)]
-            try:
-                subprocess.run(le_cmd, check=True, capture_output=True)
-            except Exception:
-                continue
-            if sysname == "darwin":
-                alt = target_build_dir / f"{le_name}.so"
-                try:
-                    if not alt.exists():
-                        shutil.copy2(le_out, alt)
+                        shutil.copy2(out_mod, alt)
                 except Exception:
                     pass
 
