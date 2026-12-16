@@ -789,7 +789,13 @@ class CicsTranslator:
             into_buf = raw_into.strip().upper() if raw_into else "OMF-CICS-DUMMY-BUF"
             rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
             # FLAG_READ_UPDATE=1 so runtime can track current record for DELETE/REWRITE.
-            update_flag = "1" if re.search(r"\bUPDATE\b", stmt, flags=re.IGNORECASE) else "0"
+            # FLAG_READ_GTEQ=4: return the first record with key >= RIDFLD.
+            read_flags = 0
+            if re.search(r"\bUPDATE\b", stmt, flags=re.IGNORECASE):
+                read_flags |= 1
+            if re.search(r"\bGTEQ\b", stmt, flags=re.IGNORECASE):
+                read_flags |= 4
+            update_flag = str(read_flags)
 
             return f"""           MOVE "READ" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1

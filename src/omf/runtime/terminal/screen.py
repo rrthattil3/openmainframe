@@ -174,7 +174,7 @@ class ScreenBuffer:
                 n = int(candidate)
             except (TypeError, ValueError):
                 continue
-            if n in (5, 7):
+            if n in (3, 5, 7):
                 return n
         # Derive from data_offset when overhead was not set explicitly.
         data_off = self._field_data_offset(bms_map, field)

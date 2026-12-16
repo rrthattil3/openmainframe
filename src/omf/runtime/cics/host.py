@@ -21,6 +21,7 @@ from omf.runtime.datasets.manager import DatasetManager
 # OMF-CICS-FLAGS bits (translator → bridge → host).
 FLAG_READ_UPDATE = 1
 FLAG_IMPLICIT_RID = 2
+FLAG_READ_GTEQ = 4
 
 
 @dataclass
@@ -106,6 +107,8 @@ class CicsHost:
         # Process-lifetime cache of GnuCOBOL program modules (path → CDLL).
         # Reloading the same .dylib/.so with RTLD_GLOBAL each request corrupts libcob heap.
         self._cobol_modules: Dict[str, Any] = {}
+        # Programs currently on the native call stack (never CANCEL these).
+        self._active_programs: Dict[str, int] = {}
         self._default_session = self._get_or_create_session("default")
         from omf.runtime.ims.dli import DliService
         from omf.runtime.mq.service import MqService
@@ -599,7 +602,7 @@ class CicsHost:
             if fn is None:
                 raise RuntimeError(f"Entry point '{pgm_name}' not found in module")
             prev_commarea = s.commarea
-            fn(eib_buf, comm_buf)
+            self._invoke_with_fresh_storage(mod, pgm_name, fn, eib_buf, comm_buf)
             if s.commarea is prev_commarea:
                 s.commarea = bytes(comm_buf.raw).rstrip(b"\x00")
         except Exception as e:
@@ -662,7 +665,7 @@ class CicsHost:
         fn = getattr(mod, pgm_name, None) or getattr(mod, pgm_name.lower(), None)
         if fn is None:
             raise RuntimeError(f"Entry point '{pgm_name}' not found in module")
-        fn(eib_buf, comm_buf)
+        self._invoke_with_fresh_storage(mod, pgm_name, fn, eib_buf, comm_buf)
         # If RETURN/XCTL/LINK command handlers already updated commarea, trust them.
         # Clobbering here breaks pseudo-conversational programs that RETURN a WS
         # commarea different from DFHCOMMAREA (EF-4 double-enter).
@@ -700,6 +703,35 @@ class CicsHost:
             if c.is_file():
                 return c
         return None
+
+    def _invoke_with_fresh_storage(self, mod: Any, pgm_name: str, fn: Any, eib_buf: Any, comm_buf: Any) -> None:
+        """Run a program entry with CICS task semantics for WORKING-STORAGE.
+
+        CICS gives every task (and every LINK/XCTL) a fresh copy of WORKING-STORAGE.
+        Modules are cached per process, so without a CANCEL a pseudo-conversational
+        program would see switches left over from its previous task. ``cob_cancel``
+        makes GnuCOBOL re-initialise WORKING-STORAGE on the next entry. A program
+        already on the call stack (recursive LINK) is not cancelled.
+        """
+        key = (pgm_name or "").upper()
+        if not self._active_programs.get(key):
+            cancel = getattr(mod, "cob_cancel", None)
+            if cancel is not None:
+                try:
+                    import ctypes
+
+                    cancel.argtypes = [ctypes.c_char_p]
+                    cancel.restype = None
+                    cancel(key.encode("latin-1"))
+                except Exception:
+                    pass
+        self._active_programs[key] = self._active_programs.get(key, 0) + 1
+        try:
+            fn(eib_buf, comm_buf)
+        finally:
+            self._active_programs[key] -= 1
+            if self._active_programs[key] <= 0:
+                self._active_programs.pop(key, None)
 
     def _load_program_module(self, mod_file: Path) -> Any:
         """Load a GnuCOBOL program module once per process; reuse the CDLL handle."""
@@ -861,6 +893,15 @@ class CicsHost:
             dsn = self._resolve_cics_file_dsn(arg1)
             key_str = self._normalize_vsam_key(dsn, key)
             record = self._read_record_with_key_fallback(dsn, key_str)
+            if record is None and flags & FLAG_READ_GTEQ:
+                # READ GTEQ: first record whose key >= RIDFLD; RIDFLD gets the actual key.
+                try:
+                    rows = self.dataset_manager.browse_records(dsn, key_str, gteq=True)
+                except Exception:
+                    rows = []
+                if rows:
+                    key_str, record = rows[0][0], rows[0][1]
+                    key = key_str.encode("latin-1", errors="replace")
             if record is not None:
                 if flags & FLAG_READ_UPDATE:
                     s.file_records[dsn] = {"key": key_str, "for_update": True}
