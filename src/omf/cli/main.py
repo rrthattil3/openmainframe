@@ -199,7 +199,7 @@ def build(app_dir, clean, no_ai, keep_intermediates, config_path):
     except Exception as e:
         click.echo(f"Warning: Database initialization/check failed: {e}")
 
-    click.echo(f"Building application '{air.application_id}'...")
+    click.echo(f"Building '{source_path.name}'...")
     builder = BuildEngine(air, cfg, base_dir=base_dir, no_ai=no_ai, keep_intermediates=keep_intermediates)
     try:
         manifest = builder.build()
