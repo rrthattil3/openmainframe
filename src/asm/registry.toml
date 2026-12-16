@@ -11,9 +11,9 @@ impl = "src/asm/MVSWAIT.c"
 routine_type = "assembler"
 contract = "Wait/delay for PIC S9(8) COMP hundredths-of-second (STIMER WAIT semantics)."
 evidence = [
-  "apps/app-a/app/asm/MVSWAIT.asm",
-  "apps/app-a/app/maclib/ASMWAIT.mac",
-  "apps/app-a/app/cbl/COBSWAIT.cbl",
+  "/app/asm/MVSWAIT.asm",
+  "/app/maclib/ASMWAIT.mac",
+  "app/cbl/COBSWAIT.cbl",
 ]
 
 [[adapters]]
@@ -25,7 +25,7 @@ impl = "src/asm/COBDATFT.c"
 routine_type = "assembler"
 contract = "Date conversion over CODATECN-REC (YYYYMMDD <-> YYYY-MM-DD) per CODATECN DSECT/copybook."
 evidence = [
-  "apps/app-a/app/asm/COBDATFT.asm",
-  "apps/app-a/app/maclib/COCDATFT.mac",
-  "apps/app-a/app/cbl/CBACT01C.cbl",
+  "/app/asm/COBDATFT.asm",
+  "/app/maclib/COCDATFT.mac",
+  "/app/cbl/CBACT01C.cbl",
 ]
