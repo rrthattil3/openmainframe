@@ -1,6 +1,23 @@
 """Source format normalization (expanding tabs and stripping sequence area 73-80 in fixed format)."""
 
 import re
+from typing import List
+
+
+def split_source_lines(text: str) -> List[str]:
+    """Split source text on real line endings only (CRLF/CR/LF).
+
+    Python splitlines() also splits on Unicode/control separators like
+    \\x0b, \\x0c, \\x1c-\\x1e, \\x85, \\u2028, \\u2029, which can break mainframe
+    source bytes transferred into text. A trailing line ending does not add an
+    extra empty line.
+    """
+    if not text:
+        return []
+    lines = re.split(r"\r\n|\r|\n", text)
+    if text.endswith(("\r", "\n")) and lines and lines[-1] == "":
+        lines.pop()
+    return lines
 
 
 class FormatNormalizer:
@@ -13,7 +30,7 @@ class FormatNormalizer:
 
     @staticmethod
     def normalize_fixed_format(content: str) -> str:
-        lines = content.splitlines()
+        lines = split_source_lines(content)
         # IBM default: D/d in indicator column (7) are comments unless WITH DEBUGGING MODE.
         debugging = any(
             FormatNormalizer._DEBUGGING_MODE_RE.match(line)

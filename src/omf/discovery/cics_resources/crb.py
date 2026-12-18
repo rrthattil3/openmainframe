@@ -153,7 +153,7 @@ def _parse_crb_lines(
         current_kind = None
         fields = {}
 
-    for raw in (text or "").splitlines():
+    for raw in split_source_lines(text or ""):
         line = raw.rstrip()
         if not line.strip() or line.strip().startswith("#"):
             continue

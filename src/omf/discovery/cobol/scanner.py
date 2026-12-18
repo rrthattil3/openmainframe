@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from omf.transform.format import split_source_lines
 from omf.model.air import (
     CobolCall,
     CobolCopyReference,
@@ -23,7 +24,7 @@ class CobolScanner:
     def clean_fixed_lines(content: str) -> List[Tuple[int, str]]:
         """Returns list of (line_num_1_based, code_content_cols_8_to_72)."""
         result = []
-        for line_num, line in enumerate(content.splitlines(), start=1):
+        for line_num, line in enumerate(split_source_lines(content), start=1):
             if len(line) >= 7:
                 ind = line[6]
                 if ind in ("*", "/"):

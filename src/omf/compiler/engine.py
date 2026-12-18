@@ -19,7 +19,7 @@ from omf.model.air import AIRModel
 from omf.preproc.abi import ABI_VERSION
 from omf.preproc.engine import PreprocessorEngine
 from omf.preproc.gnucobol import select_mechanism
-from omf.transform.format import FormatNormalizer
+from omf.transform.format import FormatNormalizer, split_source_lines
 from omf.transform.sql import SqlTranslator
 
 
@@ -140,7 +140,7 @@ class BuildEngine:
             #    Also stage copybook-like .data members (e.g. BMS symbolic copybooks stored as *.data)
             #    when they contain COBOL data-description entries.
             def _looks_like_copybook(text: str) -> bool:
-                for line in (text or "").splitlines()[:200]:
+                for line in split_source_lines(text or "")[:200]:
                     s = line.strip()
                     if not s:
                         continue
@@ -149,6 +149,9 @@ class BuildEngine:
                     if s.upper().startswith("01 ") or s.upper().startswith("COPY "):
                         return True
                 return False
+
+            copybook_refs: Dict[str, List[str]] = {}
+            cics_copybooks: set = set()
 
             for _rel_path, file_info in self.air.source_files.items():
                 ftype = getattr(file_info, "file_type", "")
@@ -165,15 +168,23 @@ class BuildEngine:
                     if not is_data_copybook:
                         continue
                 try:
-                    raw_text = src_path.read_text(encoding="latin-1")
+                    raw_text = src_path.read_text(encoding="utf-8", errors="backslashreplace")
                     norm_text = FormatNormalizer.normalize_fixed_format(raw_text)
                     from omf.transform.librarian import expand_librarian_includes
 
                     norm_text, _librarian_members = expand_librarian_includes(norm_text)
                     if not is_data_copybook and ftype not in ("copybook", "dclgen") and not _looks_like_copybook(norm_text):
                         continue
+
+                    cpy_name = src_path.stem.upper()
+                    copybook_refs[cpy_name] = self._copy_references(norm_text)
+                    from omf.transform.cics import CicsTranslator
+                    if CicsTranslator.has_live_exec_cics(norm_text):
+                        cics_copybooks.add(cpy_name)
+
                     if any(token in norm_text.upper() for token in ("EXEC SQL", "EXEC CICS", "EXEC DLI")):
-                        pre_cpy = preprocessor.preprocess(norm_text, source_path=str(src_path))
+                        # Copybooks are fragments: translate statements only, no program scaffolding.
+                        pre_cpy = preprocessor.preprocess(norm_text, source_path=str(src_path), fragment=True)
                         norm_text = pre_cpy.text
                         self._collect_preproc_reports(manifest, pre_cpy.reports)
                         if pre_cpy.unresolved:
@@ -266,7 +277,16 @@ class BuildEngine:
                     code, done = self._set_outer_program_entry(code, source_program_id, prog_id.upper())
                     entry_rewrite = "applied" if done else "not-applied"
 
-                pre = preprocessor.preprocess(code, source_path=str(src_path))
+                from omf.transform.cics import CicsTranslator
+                refs = self._copy_references(code)
+                program_uses_cics = CicsTranslator.has_live_exec_cics(code) or any(
+                    self._includes_cics_copybook(r, copybook_refs, cics_copybooks) for r in refs
+                )
+                pre = preprocessor.preprocess(
+                    code,
+                    source_path=str(src_path),
+                    program_uses_cics=program_uses_cics,
+                )
                 code = pre.text
                 code = self._inline_system_copybooks(code, gen_cpy_dir)
                 self._collect_preproc_reports(manifest, pre.reports)
@@ -464,6 +484,37 @@ class BuildEngine:
                     continue
         return hashes
 
+    @staticmethod
+    def _copy_references(text: str) -> List[str]:
+        refs: List[str] = []
+        for raw in split_source_lines(text or ""):
+            line = raw
+            if len(line) > 6 and line[6] in ("*", "/"):
+                continue
+            code = line[6:72] if len(line) > 6 else line
+            for m in re.finditer(r"\bCOPY\s+([A-Z0-9_$#@.-]+)", code, re.IGNORECASE):
+                name = m.group(1).upper().rstrip(".")
+                if name and name not in refs:
+                    refs.append(name)
+        return refs
+
+    @staticmethod
+    def _includes_cics_copybook(start_name: str, refs: Dict[str, List[str]], cics_copybooks: set) -> bool:
+        seen = set()
+        stack = [start_name.upper()]
+        while stack:
+            name = stack.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            for child in refs.get(name, []):
+                cu = child.upper()
+                if cu in cics_copybooks:
+                    return True
+                if cu not in seen:
+                    stack.append(cu)
+        return False
+
     def _collect_preproc_reports(self, manifest: Dict[str, Any], reports: List[Dict[str, Any]]) -> None:
         for item in reports or []:
             kind = str(item.get("construct_kind") or "").upper()
@@ -581,7 +632,7 @@ class BuildEngine:
             "CMQV","CMQMDV","CMQMD2V","CMQODV","CMQPMOV","CMQGMOV",
             "CMQTML","CMQTMV","CMQTMC2V",
         }
-        lines = (code or "").splitlines()
+        lines = split_source_lines(code or "")
         out = []
         changed = False
         i = 0
@@ -594,7 +645,7 @@ class BuildEngine:
                     content = self._read_system_copybook(name, cpy_dir)
                     if content is not None:
                         out.append(f"      *COPY {name}.")
-                        for cl in content.splitlines():
+                        for cl in split_source_lines(content):
                             out.append(cl)
                         out.append(f"      *END {name}.")
                         changed = True
@@ -621,7 +672,7 @@ class BuildEngine:
                         content = self._read_system_copybook(name, cpy_dir)
                         if content is not None:
                             out.append(f"      *COPY {name}.")
-                            for cl in content.splitlines():
+                            for cl in split_source_lines(content):
                                 out.append(cl)
                             out.append(f"      *END {name}.")
                             changed = True
@@ -653,7 +704,7 @@ class BuildEngine:
 
     @staticmethod
     def _strip_leading_control_cards(code: str) -> str:
-        lines = (code or "").splitlines()
+        lines = split_source_lines(code or "")
         i = 0
         changed = False
         # Only strip at file start / before IDENTIFICATION/ID/PROGRAM-ID.
@@ -758,7 +809,7 @@ class BuildEngine:
         pat = re.compile(
             r"(?im)^(\s*PROGRAM-ID\.\s+[A-Z0-9\-]+)(\s*)$"
         )
-        lines = (code or "").splitlines()
+        lines = split_source_lines(code or "")
         changed = False
         for idx, line in enumerate(lines):
             m = pat.match(line)
@@ -884,7 +935,7 @@ class BuildEngine:
                 if idx < len(select_keys) and select_keys[idx]:
                     fd_key[fd] = select_keys[idx]
 
-            lines = code.splitlines()
+            lines = split_source_lines(code)
             out = []
             i = 0
             while i < len(lines):

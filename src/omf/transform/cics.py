@@ -4,6 +4,7 @@ import re
 from typing import Tuple
 
 from omf.preproc.signature import clean_exec_statement
+from omf.transform.format import split_source_lines
 
 
 class CicsTranslator:
@@ -115,58 +116,105 @@ class CicsTranslator:
         )
 
     @classmethod
-    def translate_reported(cls, source_code: str):
+    def _mask_literals_and_comments(cls, source_code: str) -> str:
+        """Blank comments/string literals so EXEC CICS detection ignores dead text."""
+        out = []
+        for line in split_source_lines(source_code or ""):
+            if len(line) >= 7 and line[6] in "*/":
+                out.append(" " * len(line))
+                continue
+            chars = list(line)
+            in_str = None
+            i = 0
+            while i < len(chars):
+                ch = chars[i]
+                if in_str:
+                    if ch == in_str:
+                        if i + 1 < len(chars) and chars[i + 1] == in_str:
+                            chars[i] = " "
+                            chars[i + 1] = " "
+                            i += 2
+                            continue
+                        chars[i] = " "
+                        in_str = None
+                    else:
+                        chars[i] = " "
+                    i += 1
+                    continue
+                if ch in ("'", '"'):
+                    in_str = ch
+                    chars[i] = " "
+                    i += 1
+                    continue
+                i += 1
+            out.append("".join(chars))
+        return "\n".join(out)
+
+    @classmethod
+    def has_live_exec_cics(cls, source_code: str) -> bool:
+        return bool(re.search(r"\bEXEC\s+CICS\b", cls._mask_literals_and_comments(source_code or ""), re.IGNORECASE))
+
+    @classmethod
+    def translate_reported(cls, source_code: str, fragment: bool = False, program_uses_cics: bool = False):
+        """Translate EXEC CICS for a program or copybook fragment.
+
+        fragment=True: translate statements only; do not inject program scaffolding.
+        program_uses_cics=True: program needs CICS scaffolding even if only its
+        copybooks contain EXEC CICS.
+        """
         reports = []
-        if "EXEC CICS" not in source_code.upper():
+        live_cics = cls.has_live_exec_cics(source_code)
+        if not live_cics and not (program_uses_cics and not fragment):
             transformed = cls._apply_dfhresp(source_code)
             return cls._replace_dfhvalue(transformed, reports), reports
 
         transformed = source_code
 
-        # 1. Inject DFHEIBLK into LINKAGE SECTION
-        commarea_def = "" if "DFHCOMMAREA" in transformed.upper() else "       01  DFHCOMMAREA PIC X(1).\n"
-        link_match = re.search(r"(\bLINKAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
-        if link_match:
-            nl_idx = transformed.find("\n", link_match.end())
-            idx = nl_idx + 1 if nl_idx != -1 else link_match.end()
-            transformed = transformed[:idx] + "       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
-        else:
-            # If no linkage section, create one before PROCEDURE DIVISION (line-safe).
-            proc_match = re.search(r"(?m)^[ ]{0,6} {1,4}PROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
-            if not proc_match:
-                proc_match = re.search(r"\bPROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
-            if proc_match:
-                line_start = transformed.rfind("\n", 0, proc_match.start()) + 1
-                insert = "       LINKAGE SECTION.\n       COPY DFHEIBLK.\n" + commarea_def
-                transformed = transformed[:line_start] + insert + transformed[line_start:]
+        if not fragment:
+            # 1. Inject DFHEIBLK into LINKAGE SECTION
+            commarea_def = "" if "DFHCOMMAREA" in transformed.upper() else "       01  DFHCOMMAREA PIC X(1).\n"
+            link_match = re.search(r"(\bLINKAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
+            if link_match:
+                nl_idx = transformed.find("\n", link_match.end())
+                idx = nl_idx + 1 if nl_idx != -1 else link_match.end()
+                transformed = transformed[:idx] + "       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
+            else:
+                # If no linkage section, create one before PROCEDURE DIVISION (line-safe).
+                proc_match = re.search(r"(?m)^[ ]{0,6} {1,4}PROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
+                if not proc_match:
+                    proc_match = re.search(r"\bPROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
+                if proc_match:
+                    line_start = transformed.rfind("\n", 0, proc_match.start()) + 1
+                    insert = "       LINKAGE SECTION.\n       COPY DFHEIBLK.\n" + commarea_def
+                    transformed = transformed[:line_start] + insert + transformed[line_start:]
 
-        # 2. Ensure PROCEDURE DIVISION has USING DFHEIBLK DFHCOMMAREA
-        proc_div_m = re.search(r"\bPROCEDURE\s+DIVISION([^\.]*)\.", transformed, re.IGNORECASE)
-        if proc_div_m:
-            header_args = proc_div_m.group(1).upper()
-            if "USING" not in header_args:
-                transformed = re.sub(
-                    r"(\bPROCEDURE\s+DIVISION\b)(\s*\.)",
-                    r"\1 USING DFHEIBLK DFHCOMMAREA\2",
-                    transformed,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
-            elif "DFHEIBLK" not in header_args:
-                transformed = re.sub(
-                    r"(\bPROCEDURE\s+DIVISION\s+USING\s+)",
-                    r"\1DFHEIBLK ",
-                    transformed,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
+            # 2. Ensure PROCEDURE DIVISION has USING DFHEIBLK DFHCOMMAREA
+            proc_div_m = re.search(r"\bPROCEDURE\s+DIVISION([^\.]*)\.", transformed, re.IGNORECASE)
+            if proc_div_m:
+                header_args = proc_div_m.group(1).upper()
+                if "USING" not in header_args:
+                    transformed = re.sub(
+                        r"(\bPROCEDURE\s+DIVISION\b)(\s*\.)",
+                        r"\1 USING DFHEIBLK DFHCOMMAREA\2",
+                        transformed,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                elif "DFHEIBLK" not in header_args:
+                    transformed = re.sub(
+                        r"(\bPROCEDURE\s+DIVISION\s+USING\s+)",
+                        r"\1DFHEIBLK ",
+                        transformed,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
 
-        # 3. Inject interface block in WORKING-STORAGE SECTION
-        ws_match = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
-        if ws_match:
-            nl_idx = transformed.find("\n", ws_match.end())
-            idx = nl_idx + 1 if nl_idx != -1 else ws_match.end()
-            transformed = transformed[:idx] + cls.INTERFACE_BLOCK + "\n" + transformed[idx:]
+            # 3. Inject interface block in WORKING-STORAGE SECTION
+            ws_match = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
+            if ws_match:
+                nl_idx = transformed.find("\n", ws_match.end())
+                idx = nl_idx + 1 if nl_idx != -1 else ws_match.end()
+                transformed = transformed[:idx] + cls.INTERFACE_BLOCK + "\n" + transformed[idx:]
 
         # 4. Replace each EXEC CICS ... END-EXEC block.
         # Match on a copy with literals and comments blanked so a string such as
@@ -370,7 +418,7 @@ class CicsTranslator:
         col 72 and GnuCOBOL will ignore the truncated tail. We cap/rebase indentation to keep
         generated lines fixed-format-safe.
         """
-        lines = translated.splitlines()
+        lines = split_source_lines(translated)
         if not lines:
             return translated
         # Strip common leading whitespace from generated block.
@@ -461,7 +509,7 @@ class CicsTranslator:
             if translated.rstrip().endswith("GOBACK"):
                 if dot:
                     goback_indent = " " * 11
-                    for line in reversed(translated.splitlines()):
+                    for line in reversed(split_source_lines(translated)):
                         if line.strip():
                             goback_indent = line[: len(line) - len(line.lstrip(" "))]
                             break
@@ -507,7 +555,7 @@ class CicsTranslator:
     def _ensure_fixed_format_safe(cls, translated: str) -> str:
         """Rewrite over-long MOVE … TO OMF-CICS-LEN lines so cobc fixed format keeps LEN."""
         out_lines = []
-        for line in (translated or "").splitlines():
+        for line in split_source_lines(translated or ""):
             if len(line) <= 72 or "OMF-CICS-LEN" not in line:
                 out_lines.append(line)
                 continue

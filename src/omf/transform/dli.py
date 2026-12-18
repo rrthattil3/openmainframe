@@ -31,18 +31,19 @@ class DliTranslator:
         return code
 
     @classmethod
-    def translate_reported(cls, source_code: str):
+    def translate_reported(cls, source_code: str, fragment: bool = False):
         reports = []
         if "EXEC DLI" not in source_code.upper():
             return source_code, reports
 
         transformed = source_code
 
-        # 1. Inject DIB in WORKING-STORAGE SECTION
-        ws_match = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
-        if ws_match:
-            idx = ws_match.end()
-            transformed = transformed[:idx] + "\n" + cls.DIB_BLOCK + "\n" + transformed[idx:]
+        # 1. Inject DIB in WORKING-STORAGE SECTION (programs only, not copybook fragments).
+        if not fragment:
+            ws_match = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
+            if ws_match:
+                idx = ws_match.end()
+                transformed = transformed[:idx] + "\n" + cls.DIB_BLOCK + "\n" + transformed[idx:]
 
         # 2. Translate EXEC DLI ... END-EXEC statements
         block_pat = re.compile(r"EXEC\s+DLI\s+(.*?)\s+END-EXEC\.?", re.IGNORECASE | re.DOTALL)

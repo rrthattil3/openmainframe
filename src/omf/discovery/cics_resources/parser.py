@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from omf.transform.format import split_source_lines
+
 from omf.model.air import (
     CicsFileResource,
     CicsTdQueueResource,
@@ -35,7 +37,7 @@ class CsdParser:
         statements: List[str] = []
         current_stmt: List[str] = []
 
-        for line in raw_content.splitlines():
+        for line in split_source_lines(raw_content):
             line_str = line.strip()
             if not line_str or line_str.startswith("*"):
                 continue
