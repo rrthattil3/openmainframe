@@ -19,23 +19,48 @@ class BmsParser:
         except Exception:
             return None
 
-        # Assemble continuation lines (lines ending with '-' or ending before col 72 with space continuation)
+        # Assemble continuation lines.
+        # Assembler source format: statement in columns 1-71, a non-blank column 72
+        # marks continuation, columns 73-80 are sequence numbers. Continuation lines
+        # resume at column 16; a literal left open at column 71 continues exactly there.
         logical_statements: List[Tuple[str, str]] = []  # (label, statement_body)
         current_label = ""
         current_body = ""
+        col72_cont = False
+        cur_line_body = ""
+
+        def _open_quote(text: str) -> bool:
+            # BMS literals use apostrophes; '' inside a literal is one apostrophe.
+            return text.replace("''", "").count("'") % 2 == 1
 
         for line in raw_lines:
             line_str = line.rstrip("\r\n")
             if not line_str or line_str.startswith("*"):
                 continue
 
-            # Strip continuation characters at column 72 or end of line
-            is_cont = False
-            if line_str.rstrip().endswith("-"):
-                is_cont = True
-                line_body = line_str.rstrip()[:-1].rstrip()
+            col72_prev = col72_cont
+            prev_line_body = cur_line_body
+            # Col 72 (index 71) is continuation marker in standard assembler format.
+            # Avoid treating quote chars as continuation markers (they can be data).
+            c72 = line_str[71] if len(line_str) >= 72 else " "
+            col72_cont = c72 not in (" ", "'", '"')
+            # Some sources put continuation marker (X/-/+) in col 73 (index 72).
+            if not col72_cont and len(line_str) > 72 and line_str[72] in ("X", "x", "-", "+") and c72 == " ":
+                col72_cont = True
+            if col72_cont:
+                # drop continuation marker + sequence area
+                line_body = line_str[:71]
+            elif len(line_str) > 72:
+                # no continuation marker; keep col 72 content but drop sequence cols 73-80
+                line_body = line_str[:72]
             else:
-                line_body = line_str.rstrip()
+                line_body = line_str
+            # Older inputs mark continuation with a trailing '-' instead.
+            if not col72_cont and line_body.rstrip().endswith("-") and not _open_quote(current_body + line_body):
+                line_body = line_body.rstrip()[:-1]
+                col72_cont = True
+
+            cur_line_body = line_body
 
             # Check if this line starts a new macro statement
             # Form: [LABEL] DFHMSD/DFHMDI/DFHMDF [PARAMS]
@@ -45,12 +70,28 @@ class BmsParser:
                     logical_statements.append((current_label, current_body))
                 current_label = (m.group(1) or "").strip().upper()
                 macro = m.group(2).upper()
-                params = m.group(3).strip()
+                params = m.group(3).lstrip()
+                if not _open_quote(params):
+                    params = params.rstrip()
                 current_body = f"{macro} {params}"
             else:
                 # Continuation
                 if current_body:
-                    current_body += " " + line_body.strip()
+                    standard = len(line_body) > 15 and not line_body[:15].strip()
+                    if _open_quote(current_body):
+                        piece = line_body[15:] if standard else line_body.lstrip()
+                        current_body += piece if _open_quote(current_body + piece) else piece.rstrip()
+                    elif standard and col72_prev:
+                        prev = prev_line_body.rstrip()
+                        if prev.endswith(",") or len(prev) >= 71:
+                            # Operands continue at column 16, joined with no blank.
+                            piece = line_body[15:].lstrip()
+                            body = current_body.rstrip()
+                            # A literal opened on this line and continued keeps its blanks.
+                            current_body = body + (piece if _open_quote(body + piece) else piece.rstrip())
+                        # else: operand field ended before col 71; continuation line is a comment.
+                    else:
+                        current_body += " " + line_body.strip()
 
         if current_body:
             logical_statements.append((current_label, current_body))
@@ -92,8 +133,13 @@ class BmsParser:
                 len_m = re.search(r"\bLENGTH\s*=\s*([0-9]+)", params, re.IGNORECASE)
                 flen = int(len_m.group(1)) if len_m else 1
 
-                init_m = re.search(r"\bINITIAL\s*=\s*[\x27\x22]([^\x27\x22]*)[\x27\x22]", params, re.IGNORECASE)
-                init_text = init_m.group(1) if init_m else None
+                # Assembler literal: '' is one apostrophe and && is one ampersand.
+                init_m = re.search(r"\bINITIAL\s*=\s*'((?:[^']|'')*)'", params, re.IGNORECASE)
+                if init_m:
+                    init_text = init_m.group(1).replace("''", "'").replace("&&", "&")
+                else:
+                    init_m = re.search(r'\bINITIAL\s*=\s*"([^"]*)"', params, re.IGNORECASE)
+                    init_text = init_m.group(1) if init_m else None
 
                 color_m = re.search(r"\bCOLOR\s*=\s*([A-Z]+)", params, re.IGNORECASE)
                 color = color_m.group(1).upper() if color_m else "DEFAULT"

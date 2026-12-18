@@ -173,6 +173,9 @@ class BuildEngine:
                     from omf.transform.librarian import expand_librarian_includes
 
                     norm_text, _librarian_members = expand_librarian_includes(norm_text)
+                    from omf.transform.literals import hexify_unreadable_literals
+                    norm_text, n_hex = hexify_unreadable_literals(norm_text)
+                    manifest["hex_literal_rewrites"] = int(manifest.get("hex_literal_rewrites", 0)) + n_hex
                     if not is_data_copybook and ftype not in ("copybook", "dclgen") and not _looks_like_copybook(norm_text):
                         continue
 
@@ -260,6 +263,9 @@ class BuildEngine:
                 from omf.transform.librarian import expand_librarian_includes
 
                 code, librarian_members = expand_librarian_includes(code)
+                from omf.transform.literals import hexify_unreadable_literals
+                code, n_hex = hexify_unreadable_literals(code)
+                manifest["hex_literal_rewrites"] = int(manifest.get("hex_literal_rewrites", 0)) + n_hex
                 code = self._apply_generic_compat_fixes(code)
 
                 # A3: key by load-module/member name. If source PROGRAM-ID differs,
@@ -837,6 +843,45 @@ class BuildEngine:
         """Stage copybook-like .data members generically (no app-specific names)."""
         pass
 
+
+    @staticmethod
+    def _fix_value_are(code: str) -> str:
+        """Blank the noise word in `VALUE ARE ...` (OS/VS COBOL form).
+
+        IBM accepts `VALUE ARE` as a synonym for `VALUES ARE`; GnuCOBOL rejects it.
+        ARE is an optional noise word, so replacing it with spaces keeps meaning and
+        column positions (fixed format). Comment lines are left alone.
+        """
+        if not re.search(r"(?i)\bARE\b", code or ""):
+            return code
+
+        lines = split_source_lines(code)
+        changed = False
+        prev_value_eol = False
+        value_are_same = re.compile(r"(?i)(\bVALUE\s+)ARE\b")
+        value_at_eol = re.compile(r"(?i)\bVALUE\s*$")
+        are_at_bol = re.compile(r"(?i)^(\s*)ARE\b")
+        for idx, line in enumerate(lines):
+            if len(line) >= 7 and line[6] in "*/":
+                continue
+            if not line.strip():
+                prev_value_eol = False
+                continue
+            area = line[7:] if len(line) > 7 else ""
+            head = line[:7] if len(line) > 7 else line
+            if len(line) <= 7:
+                prev_value_eol = False
+                continue
+            new_area = value_are_same.sub(lambda m: m.group(1) + "   ", area)
+            if prev_value_eol:
+                new_area = are_at_bol.sub(lambda m: m.group(1) + "   ", new_area)
+            if new_area != area:
+                lines[idx] = head + new_area
+                changed = True
+            prev_value_eol = bool(value_at_eol.search(new_area))
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if (code or "").endswith(("\n", "\r")) else "")
     def _fix_indexed_record_key_scope(self, code: str) -> str:
         """Fix RECORD KEY names declared via WORKING-STORAGE COPY but referenced in FILE-CONTROL.
 
