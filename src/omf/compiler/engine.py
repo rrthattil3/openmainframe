@@ -213,6 +213,15 @@ class BuildEngine:
                         continue
                     sym_cpy = BmsParser.generate_symbolic_copybook(mset)
                     self._write_copybook_variants(gen_cpy_dir, mset.name, sym_cpy)
+                    # A9: some programs COPY the mapset by member/file name, not DFHMSD label.
+                    member_name = Path(getattr(mset, "source_file", "") or "").stem.upper()
+                    if member_name and member_name != stem:
+                        member_exists = any(
+                            (gen_cpy_dir / f"{member_name}{ext}").is_file()
+                            for ext in (".cpy", ".CPY", ".data", "")
+                        ) or any(gen_cpy_dir.glob(f"{member_name}.*"))
+                        if not member_exists:
+                            self._write_copybook_variants(gen_cpy_dir, member_name, sym_cpy)
                 except Exception:
                     continue
 

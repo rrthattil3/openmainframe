@@ -202,6 +202,8 @@ class BmsMapSet(BaseModel):
     generated_copybook: Optional[str] = None
     # True when this mapset came from a symbolic copybook, not DFHMSD macros.
     symbolic_only: bool = False
+    # BMS BASE= operand: symbolic maps overlay this storage area (e.g. DFHTIOA).
+    base: Optional[str] = None
 
 
 class DatasetDefinition(BaseModel):

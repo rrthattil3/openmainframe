@@ -97,6 +97,7 @@ class BmsParser:
             logical_statements.append((current_label, current_body))
 
         mapset_name = os.path.splitext(os.path.basename(file_path))[0].upper()
+        base_name: Optional[str] = None
         maps: List[BmsMap] = []
         current_map: Optional[BmsMap] = None
 
@@ -111,6 +112,9 @@ class BmsParser:
             if macro == "DFHMSD":
                 if label and label != mapset_name:
                     mapset_name = label
+                base_m = re.search(r"\bBASE\s*=\s*([A-Z0-9#@$-]+)", params, re.IGNORECASE)
+                if base_m:
+                    base_name = base_m.group(1).upper()
 
             elif macro == "DFHMDI":
                 map_name = (label or f"MAP{len(maps)+1}").upper()
@@ -181,7 +185,7 @@ class BmsParser:
                     )
                 )
 
-        return BmsMapSet(name=mapset_name, source_file=str(file_path), maps=maps)
+        return BmsMapSet(name=mapset_name, source_file=str(file_path), maps=maps, base=base_name)
 
     @classmethod
     def looks_like_symbolic_map(cls, text: str) -> bool:
@@ -377,9 +381,15 @@ class BmsParser:
             f"      *================================================================*",
         ]
 
+        base = (getattr(mapset, "base", None) or "").upper()
+        if base:
+            lines.append(f"      *  BASE={base}: each map overlays {base} (01 REDEFINES {base}).")
         for bms_map in mapset.maps:
             mname = bms_map.name
-            lines.append(f"       01  {mname}I.")
+            if base:
+                lines.append(f"       01  {mname}I REDEFINES {base}.")
+            else:
+                lines.append(f"       01  {mname}I.")
             lines.append(f"           02  FILLER PIC X(12).")
 
             named_fields = [f for f in bms_map.fields if f.name]
