@@ -294,28 +294,54 @@ class DiscoveryEngine:
                 cname = p.stem.upper()
                 air.copybooks[cname] = Copybook(name=cname, source_file=str(p))
 
-        # 9. Scan COBOL programs
-        for p in all_files:
-            ext = p.suffix.lower()
-            if ext in (".cbl", ".cob", ".cobol"):
-                prog = CobolScanner.scan_file(str(p))
-                if prog:
-                    # Determine entry point type
-                    if prog.program_id in [tx.program_name for tx in air.transactions.values()]:
-                        prog.entry_point_type = "cics_transaction"
-                    else:
-                        # Check if executed in JCL
-                        for job in air.jobs.values():
-                            for st in job.steps:
-                                if st.exec_pgm == prog.program_id:
-                                    prog.entry_point_type = "batch_job_step"
-                                    break
-                    air.programs[prog.program_id] = prog
+        # 9. Scan COBOL programs.
+        # Key by load-module/member name (file stem), as z/OS invokes by member name
+        # (EXEC PGM/CALL/LINK/XCTL/CSD PROGRAM). Keep PROGRAM-ID as written.
+        cobol_files = sorted(
+            (p for p in all_files if p.suffix.lower() in (".cbl", ".cob", ".cobol")),
+            key=lambda p: str(p.relative_to(self.source_root)).lower(),
+        )
+        member_files: Dict[str, List[str]] = {}
+        program_id_members: Dict[str, Set[str]] = {}
+        tx_programs = {tx.program_name for tx in air.transactions.values()}
 
-                    # Link copybook usage
-                    for c_ref in prog.copies:
-                        if c_ref.copybook_name in air.copybooks:
-                            air.copybooks[c_ref.copybook_name].referenced_by_programs.append(prog.program_id)
+        for p in cobol_files:
+            prog = CobolScanner.scan_file(str(p))
+            if not prog:
+                continue
+            member = p.stem.upper()
+            prog.member_name = member
+            member_files.setdefault(member, []).append(str(p))
+            program_id_members.setdefault(prog.program_id, set()).add(member)
+            if member in air.programs:
+                continue  # same member in another folder: keep first in path order, report below
+
+            if member in tx_programs:
+                prog.entry_point_type = "cics_transaction"
+            else:
+                for job in air.jobs.values():
+                    for st in job.steps:
+                        if st.exec_pgm == member:
+                            prog.entry_point_type = "batch_job_step"
+                            break
+
+            air.programs[member] = prog
+
+            # Link copybook usage
+            for c_ref in prog.copies:
+                if c_ref.copybook_name in air.copybooks:
+                    air.copybooks[c_ref.copybook_name].referenced_by_programs.append(member)
+
+        air.duplicate_program_ids = {
+            pid: sorted(members)
+            for pid, members in program_id_members.items()
+            if len(members) > 1
+        }
+        air.duplicate_program_members = {
+            member: paths
+            for member, paths in member_files.items()
+            if len(paths) > 1
+        }
 
         # 10. External Routines & MQ Queues
         # Discover MQ queue resources from CSD TDQUEUE/queue definitions and explicit mappings only.
@@ -369,8 +395,9 @@ class DiscoveryEngine:
                             evidence=[asm_source] if asm_source else [],
                             contract="No host assembler adapter binding registered.",
                         )
-                if prog.program_id not in air.external_routines[target].called_by_programs:
-                    air.external_routines[target].called_by_programs.append(prog.program_id)
+                caller = getattr(prog, "member_name", None) or prog.program_id
+                if caller not in air.external_routines[target].called_by_programs:
+                    air.external_routines[target].called_by_programs.append(caller)
 
         # 10b. Optional: extract evidenced MQ queue name string literals from COBOL
         # (still does not invent QMGR names).

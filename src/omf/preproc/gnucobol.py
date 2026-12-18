@@ -28,7 +28,7 @@ def detect_preprocess_capability(cobc_path: Optional[str] = None) -> Dict[str, o
         return info
 
     try:
-        ver = subprocess.run([cobc, "--version"], capture_output=True, text=True, timeout=15)
+        ver = subprocess.run([cobc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="backslashreplace", timeout=15)
         first = (ver.stdout or ver.stderr or "").splitlines()
         info["version"] = first[0].strip() if first else ""
     except Exception as exc:
@@ -36,7 +36,7 @@ def detect_preprocess_capability(cobc_path: Optional[str] = None) -> Dict[str, o
 
     help_text = ""
     try:
-        res = subprocess.run([cobc, "--help"], capture_output=True, text=True, timeout=15)
+        res = subprocess.run([cobc, "--help"], capture_output=True, text=True, encoding="utf-8", errors="backslashreplace", timeout=15)
         help_text = (res.stdout or "") + "\n" + (res.stderr or "")
     except Exception as exc:
         info["detail"] = f"Unable to read cobc help: {exc}. Using temp compile-input staging."

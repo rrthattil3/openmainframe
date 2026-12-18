@@ -167,6 +167,9 @@ class BuildEngine:
                 try:
                     raw_text = src_path.read_text(encoding="latin-1")
                     norm_text = FormatNormalizer.normalize_fixed_format(raw_text)
+                    from omf.transform.librarian import expand_librarian_includes
+
+                    norm_text, _librarian_members = expand_librarian_includes(norm_text)
                     if not is_data_copybook and ftype not in ("copybook", "dclgen") and not _looks_like_copybook(norm_text):
                         continue
                     if any(token in norm_text.upper() for token in ("EXEC SQL", "EXEC CICS", "EXEC DLI")):
@@ -243,7 +246,26 @@ class BuildEngine:
 
                 original_hash = hashlib.sha256(raw_code.encode("latin-1", errors="replace")).hexdigest()
                 code = FormatNormalizer.normalize_fixed_format(raw_code)
+                from omf.transform.librarian import expand_librarian_includes
+
+                code, librarian_members = expand_librarian_includes(code)
                 code = self._apply_generic_compat_fixes(code)
+
+                # A3: key by load-module/member name. If source PROGRAM-ID differs,
+                # rewrite outer PROGRAM-ID in staged intermediate so GnuCOBOL entry
+                # matches the invoked member name. Never edit app source.
+                source_program_id = (getattr(prog, "program_id", "") or prog_id).upper()
+                entry_rewrite = "not-needed"
+                if source_program_id != prog_id.upper():
+                    if not self._is_valid_cobol_program_name(prog_id):
+                        manifest["failed_programs"][prog_id] = (
+                            f"Member name '{prog_id}' is not a valid COBOL module name; "
+                            f"cannot safely map PROGRAM-ID {source_program_id} to load-module name"
+                        )
+                        continue
+                    code, done = self._set_outer_program_entry(code, source_program_id, prog_id.upper())
+                    entry_rewrite = "applied" if done else "not-applied"
+
                 pre = preprocessor.preprocess(code, source_path=str(src_path))
                 code = pre.text
                 code = self._inline_system_copybooks(code, gen_cpy_dir)
@@ -256,6 +278,8 @@ class BuildEngine:
                 intermediate_hash = hashlib.sha256(code.encode("latin-1", errors="replace")).hexdigest()
                 provenance = {
                     "program_id": prog_id,
+                    "source_program_id": source_program_id,
+                    "entry_name_rewrite": entry_rewrite,
                     "artifact_role": "compiler-intermediate",
                     "disposable": True,
                     "original_path": str(src_path),
@@ -265,15 +289,24 @@ class BuildEngine:
                     "abi_version": ABI_VERSION,
                     "preprocess_mechanism": mechanism,
                     "mapping_sources": sorted({str(r.get("mapping_source")) for r in pre.reports if r.get("mapping_source")}),
+                    "librarian_includes": librarian_members,
                 }
                 manifest["intermediates"].append(provenance)
                 manifest["source_hashes"][str(src_path)] = original_hash
+
+                if entry_rewrite == "not-applied":
+                    manifest["failed_programs"][prog_id] = (
+                        f"PROGRAM-ID {source_program_id} could not be set to load-module name "
+                        f"{prog_id} in staged intermediate (PROGRAM-ID paragraph not recognised)"
+                    )
+                    continue
 
                 success, err_msg = self._compile_cobol_program(
                     prog_id, dest_cbl, prog, bridge_lib_path, code, gen_cpy_dir, staging_build
                 )
                 if success:
                     manifest["compiled_programs"][prog_id] = {
+                        "source_program_id": source_program_id,
                         "output_binary": str(self.build_dir / prog_id),
                         "staged_output": str(staging_build / prog_id),
                         "source_hash": original_hash,
@@ -655,6 +688,69 @@ class BuildEngine:
                 continue
             break
         return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "") if changed else code
+
+    @staticmethod
+    def _is_valid_cobol_program_name(name: str) -> bool:
+        # Conservative: COBOL user-defined word / module name safe for PROGRAM-ID and file naming.
+        return bool(re.fullmatch(r"[A-Z0-9][A-Z0-9-]{0,29}", (name or "").upper()))
+
+    @staticmethod
+    def _set_outer_program_entry(code: str, old_name: str, new_name: str) -> Tuple[str, bool]:
+        """Rename outermost PROGRAM-ID (and its END PROGRAM) in a staged intermediate.
+
+        On z/OS a program is invoked by its load-module name (member name), not by
+        PROGRAM-ID. GnuCOBOL derives module entry from PROGRAM-ID, so staged copy
+        uses member name when different. Only the first live PROGRAM-ID is changed.
+        """
+        def split_source_lines(text: str) -> List[str]:
+            if text == "":
+                return []
+            parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if parts and parts[-1] == "" and text.endswith(("\n", "\r")):
+                parts = parts[:-1]
+            return parts
+
+        lines = split_source_lines(code or "")
+        pid_re = re.compile(
+            r"(\bPROGRAM-ID\s*\.?\s*)(['\"]?)" + re.escape(old_name) + r"(['\"]?)(?![A-Z0-9\-])",
+            re.IGNORECASE,
+        )
+        end_re = re.compile(
+            r"(\bEND\s+PROGRAM\s+)(['\"]?)" + re.escape(old_name) + r"(['\"]?)(?![A-Z0-9\-])",
+            re.IGNORECASE,
+        )
+
+        def _live(line: str) -> bool:
+            return not (len(line) >= 7 and line[6] in "*/")
+
+        def _fit(line: str) -> str:
+            # Keep text within col 72 when name grows (fixed format).
+            if len(line) <= 72:
+                return line
+            fitted = (line[:7] + re.sub(r" {2,}", " ", line[7:])).rstrip()
+            return fitted[:72]
+
+        applied = False
+        for idx, line in enumerate(lines):
+            if not _live(line) or "PROGRAM-ID" not in line.upper():
+                continue
+            new_line, n = pid_re.subn(lambda m: m.group(1) + m.group(2) + new_name + m.group(3), line, count=1)
+            if n:
+                lines[idx] = _fit(new_line)
+                applied = True
+            break  # only outermost PROGRAM-ID
+
+        if not applied:
+            return code, False
+
+        for idx, line in enumerate(lines):
+            if _live(line) and end_re.search(line):
+                lines[idx] = _fit(end_re.sub(lambda m: m.group(1) + m.group(2) + new_name + m.group(3), line))
+
+        result = "\n".join(lines)
+        if (code or "").endswith("\n"):
+            result += "\n"
+        return result, True
 
     @staticmethod
     def _fix_missing_program_id_period(code: str) -> str:
@@ -1090,7 +1186,7 @@ class BuildEngine:
 
         cmd.append(str(src_path))
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="backslashreplace")
         if res.returncode == 0:
             self._ensure_module_extension_compat(out_bin, is_module=is_module)
             return True, ""

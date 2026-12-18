@@ -373,7 +373,7 @@ def doctor(config_path):
 
     cobc_bin = shutil.which("cobc")
     if cobc_bin:
-        res = subprocess.run([cobc_bin, "--version"], capture_output=True, text=True)
+        res = subprocess.run([cobc_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="backslashreplace")
         first_line = res.stdout.splitlines()[0] if res.stdout else "GnuCOBOL"
         click.echo(f" [OK] COBOL Compiler: {cobc_bin} ({first_line})")
     else:

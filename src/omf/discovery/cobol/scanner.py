@@ -98,6 +98,19 @@ class CobolScanner:
                     rep_items.append({"pattern": rm.group(1).strip(), "replacement": rm.group(2).strip()})
             copies.append(CobolCopyReference(copybook_name=cname, replacing_items=rep_items))
 
+        # 3b. Librarian includes (Panvalet ++INCLUDE / CA Librarian -INC) -> same as COPY.
+        seen_copies = {c.copybook_name.upper() for c in copies}
+        for m in re.finditer(r"(?im)^(?:.{6} |\s*)\+\+INCLUDE\s+([^\s.]+)", cleaned_text):
+            cname = m.group(1).upper()
+            if cname not in seen_copies:
+                copies.append(CobolCopyReference(copybook_name=cname))
+                seen_copies.add(cname)
+        for m in re.finditer(r"(?im)^(?:-INC|.{6} [ ]*-INC)\s+([^\s.]+)", cleaned_text):
+            cname = m.group(1).upper()
+            if cname not in seen_copies:
+                copies.append(CobolCopyReference(copybook_name=cname))
+                seen_copies.add(cname)
+
         # 4. Calls
         calls: List[CobolCall] = []
         static_call_pat = re.compile(r"\bCALL\s+[\x27\x22]([^\x27\x22]+)[\x27\x22]", re.IGNORECASE)

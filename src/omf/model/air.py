@@ -61,8 +61,11 @@ class CobolFileSelect(BaseModel):
 
 
 class CobolProgram(BaseModel):
-    program_id: str
+    program_id: str  # PROGRAM-ID as written in source
     source_file: str
+    # Load-module name used for invocation (EXEC PGM/CALL/LINK/XCTL/CSD PROGRAM): member name.
+    # AIR.programs is keyed by this name.
+    member_name: Optional[str] = None
     is_cics: bool = False
     is_sql: bool = False
     is_dli: bool = False
@@ -271,6 +274,11 @@ class AIRModel(BaseModel):
     source_root: str = "./app"
     source_files: Dict[str, SourceFileInfo] = Field(default_factory=dict)
     programs: Dict[str, CobolProgram] = Field(default_factory=dict)
+    # PROGRAM-ID -> member names when one PROGRAM-ID appears in multiple members.
+    duplicate_program_ids: Dict[str, List[str]] = Field(default_factory=dict)
+    # Member name -> source files when same member exists in multiple folders.
+    # First file in path order is kept in `programs`.
+    duplicate_program_members: Dict[str, List[str]] = Field(default_factory=dict)
     copybooks: Dict[str, Copybook] = Field(default_factory=dict)
     jobs: Dict[str, JclJob] = Field(default_factory=dict)
     procs: Dict[str, JclProc] = Field(default_factory=dict)

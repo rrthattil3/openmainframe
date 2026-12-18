@@ -129,6 +129,8 @@ def _compile_smoke(emission: str) -> Tuple[bool, str]:
                 [cobc, "-fsyntax-check", "-std=ibm", "-free" if emission.lstrip().startswith("*>") else "-std=ibm", str(src)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="backslashreplace",
                 timeout=30,
             )
             # Retry fixed-format if free-form flag combination failed to parse.
@@ -137,6 +139,8 @@ def _compile_smoke(emission: str) -> Tuple[bool, str]:
                     [cobc, "-fsyntax-check", "-std=ibm", str(src)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="backslashreplace",
                     timeout=30,
                 )
             if res.returncode != 0:
