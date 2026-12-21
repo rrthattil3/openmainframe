@@ -18,6 +18,9 @@ class CompilerConfig(BaseModel):
     engine: str = "gnucobol"
     version: str = "3.2"
     compile_flags: List[str] = Field(default_factory=list)
+    # Words to treat as not reserved by cobc (app/user-specific, e.g. CURSOR).
+    # Passed as -fnot-reserved=<word>.
+    not_reserved: List[str] = Field(default_factory=list)
     preprocess_mode: str = "auto"  # auto | hook | staging
     keep_intermediates: bool = False
 

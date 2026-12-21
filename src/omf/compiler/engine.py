@@ -106,6 +106,9 @@ class BuildEngine:
                 "source_hashes": {},
                 "intermediates": [],
                 "unresolved_constructs": [],
+                "hex_literal_rewrites": 0,
+                "assign_name_rewrites": 0,
+                "sort_register_decls": [],
                 "transform_reports": {
                     "sql": [],
                     "cics": [],
@@ -275,6 +278,15 @@ class BuildEngine:
                 from omf.transform.literals import hexify_unreadable_literals
                 code, n_hex = hexify_unreadable_literals(code)
                 manifest["hex_literal_rewrites"] = int(manifest.get("hex_literal_rewrites", 0)) + n_hex
+                from omf.transform.dialect import keep_first_assignment_name, declare_sort_special_registers
+                code, n_assign = keep_first_assignment_name(code)
+                manifest["assign_name_rewrites"] = int(manifest.get("assign_name_rewrites", 0)) + n_assign
+                code, sort_decls = declare_sort_special_registers(code)
+                if sort_decls:
+                    manifest.setdefault("sort_register_decls", [])
+                    for sd in sort_decls:
+                        if sd not in manifest["sort_register_decls"]:
+                            manifest["sort_register_decls"].append(sd)
                 code = self._apply_generic_compat_fixes(code)
 
                 # A3: key by load-module/member name. If source PROGRAM-ID differs,
@@ -1277,6 +1289,22 @@ class BuildEngine:
             cmd.extend(["-x", "-o", str(out_bin)])
 
         cmd.extend(["-std=ibm", "-A", "-fbracket-depth=1024"])
+        # A10/A11: unreserve IBM-not-reserved words + user-configured words.
+        try:
+            from omf.transform.dialect import COBC_NOT_RESERVED, normalize_not_reserved
+            not_reserved = list(COBC_NOT_RESERVED)
+            not_reserved.extend(normalize_not_reserved(getattr(self.config.compiler, "not_reserved", []) or []))
+            # de-dupe preserve order
+            seen = set()
+            nr = []
+            for w in not_reserved:
+                if w not in seen:
+                    seen.add(w); nr.append(w)
+            if nr:
+                cmd.append("-fnot-reserved=" + ",".join(nr))
+        except Exception:
+            # Keep build going if config has bad value? No - better fail loudly.
+            raise
         cmd.extend(list(self.config.compiler.compile_flags or []))
         for ip in inc_paths:
             if Path(ip).is_dir():

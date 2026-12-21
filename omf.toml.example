@@ -10,6 +10,9 @@ cobol_dialect = "auto"
 engine = "gnucobol"
 version = "3.2"
 compile_flags = []
+# Words GnuCOBOL reserves that this application uses as normal data names
+# (for example CURSOR). Passed to cobc as -fnot-reserved=<word>.
+not_reserved = []
 
 [database]
 backend = "sqlite"                 # sqlite | postgresql | mysql | odbc
