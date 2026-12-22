@@ -173,6 +173,9 @@ class BmsField(BaseModel):
     attr_dark: bool = False
     color: Optional[str] = "DEFAULT"
     occurs: int = 1
+    # BMS picture editing (DFHMDF PICIN/PICOUT). None means normal X(n) field.
+    picin: Optional[str] = None
+    picout: Optional[str] = None
     # Offset of I/O data within each symbolic field block. OMF-generated
     # overlays use 3 (L+A then I/O); DSATTS X(2) use 5; CardDemo-style
     # L+F+FILLER(4)+I use 7.
@@ -193,6 +196,10 @@ class BmsMap(BaseModel):
     data_offset: int = 3
     # Default block overhead for pack/extract (see BmsField.block_overhead).
     block_overhead: int = 5
+    # Extended attribute types included in symbolic map (DSATTS), e.g. COLOR/HILIGHT.
+    dsatts: List[str] = Field(default_factory=list)
+    # TIOAPFX for this map (YES/NO). None means not specified.
+    tioapfx: Optional[bool] = None
 
 
 class BmsMapSet(BaseModel):
@@ -204,6 +211,12 @@ class BmsMapSet(BaseModel):
     symbolic_only: bool = False
     # BMS BASE= operand: symbolic maps overlay this storage area (e.g. DFHTIOA).
     base: Optional[str] = None
+    # TIOAPFX default at mapset level (YES/NO). None means not specified.
+    tioapfx: Optional[bool] = None
+    # STORAGE operand (e.g. AUTO). Used for TIOAPFX defaulting.
+    storage: Optional[str] = None
+    # Diagnostics found while parsing/generating BMS (non-fatal).
+    diagnostics: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class DatasetDefinition(BaseModel):

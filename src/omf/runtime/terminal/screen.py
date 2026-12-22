@@ -150,7 +150,8 @@ class ScreenBuffer:
     def _field_data_offset(self, bms_map: BmsMap, field: BmsField) -> int:
         """I/O data offset within a symbolic field block.
 
-        OMF overlays use 3; DSATTS FILLER X(2) use 5; CardDemo FILLER X(4) use 7.
+        Standard layout is 3 (length 2 + attribute 1). Some symbolic copybooks
+        place data later (e.g. DSATTS/CardDemo variants).
         """
         for candidate in (
             getattr(field, "data_offset", None),
@@ -160,7 +161,7 @@ class ScreenBuffer:
                 n = int(candidate)
             except (TypeError, ValueError):
                 continue
-            if n in (3, 5, 7):
+            if 3 <= n <= 16:
                 return n
         return 3
 
@@ -174,13 +175,16 @@ class ScreenBuffer:
                 n = int(candidate)
             except (TypeError, ValueError):
                 continue
-            if n in (5, 7):
+            if 3 <= n <= 32:
                 return n
         # Derive from data_offset when overhead was not set explicitly.
         data_off = self._field_data_offset(bms_map, field)
         if data_off == 7:
             return 7
-        return 5
+        if data_off == 3:
+            # No explicit overhead: keep legacy 5-byte default.
+            return 5
+        return max(5, data_off)
 
     @staticmethod
     def _attr_byte_protected(attr: int) -> Optional[bool]:

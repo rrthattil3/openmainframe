@@ -153,6 +153,31 @@ def scan(app_dir, force, config_path):
     for t in sorted(air.transactions.values(), key=lambda x: x.trans_id):
         report_lines.append(f"- **{t.trans_id}** -> Program `{t.program_name}`")
 
+    # BMS diagnostics (non-fatal): layout/content issues worth reviewing.
+    bms_diags = []
+    for mset in sorted((getattr(air, "mapsets", {}) or {}).values(), key=lambda x: getattr(x, "name", "")):
+        for d in getattr(mset, "diagnostics", []) or []:
+            item = dict(d)
+            item.setdefault("mapset", getattr(mset, "name", ""))
+            item.setdefault("source_file", getattr(mset, "source_file", ""))
+            bms_diags.append(item)
+    if bms_diags:
+        report_lines.append("")
+        report_lines.append(f"## BMS Diagnostics ({len(bms_diags)})")
+        for d in bms_diags[:200]:
+            loc = d.get("source_file") or ""
+            map_name = d.get("map") or d.get("mapset") or ""
+            field = d.get("field") or ""
+            kind = d.get("kind") or "bms"
+            msg = d.get("message") or ""
+            where = " / ".join([x for x in [map_name, field] if x])
+            prefix = f"- **{kind}**"
+            if where:
+                prefix += f" ({where})"
+            report_lines.append(f"{prefix}: {msg} `{loc}`")
+        if len(bms_diags) > 200:
+            report_lines.append(f"- ... {len(bms_diags) - 200} more")
+
     with open(report_file, "w", encoding="utf-8") as fp:
         fp.write("\n".join(report_lines) + "\n")
 
