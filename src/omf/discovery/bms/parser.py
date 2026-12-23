@@ -23,11 +23,49 @@ class BmsParser:
         logical_statements: List[Tuple[str, str]] = []  # (label, statement_body)
         current_label = ""
         current_body = ""
+        # Set when the previous line was continued by a non-blank column 72
+        # (assembler fixed format): the next line resumes at column 16.
+        fixed_cont = False
 
         for line in raw_lines:
             line_str = line.rstrip("\r\n")
             if not line_str or line_str.startswith("*"):
+                fixed_cont = False
                 continue
+
+            # Assembler fixed format: columns 1-71 are the statement, a
+            # non-blank column 72 continues it, 73-80 are sequence numbers.
+            if len(line_str) >= 72 and re.fullmatch(r"[0-9 ]*", line_str[72:80]):
+                in_quote = (current_body.count("'") % 2 == 1) if fixed_cont else False
+                if fixed_cont and current_body:
+                    piece = line_str[15:71]
+                    current_body += piece if in_quote else piece.lstrip()
+                    if line_str[71] == " ":
+                        current_body = current_body.rstrip()
+                    fixed_cont = line_str[71] != " "
+                    continue
+                if line_str[71] != " ":
+                    m = re.match(r"^([A-Z0-9#@\$]+)?\s+(DFHMSD|DFHMDI|DFHMDF)\b(.*)", line_str[:71], re.IGNORECASE)
+                    if m:
+                        if current_body:
+                            logical_statements.append((current_label, current_body))
+                        current_label = (m.group(1) or "").strip().upper()
+                        params = m.group(3)
+                        # Keep trailing blanks only when a quoted literal runs on.
+                        if params.count("'") % 2 == 0:
+                            params = params.rstrip()
+                        current_body = f"{m.group(2).upper()} {params.lstrip()}"
+                        fixed_cont = True
+                        continue
+                line_str = line_str[:71]
+            elif fixed_cont and current_body and len(line_str) > 15:
+                # Short final continuation line (no sequence columns).
+                in_quote = current_body.count("'") % 2 == 1
+                piece = line_str[15:]
+                current_body += piece.rstrip() if in_quote else piece.strip()
+                fixed_cont = False
+                continue
+            fixed_cont = False
 
             # Strip continuation characters at column 72 or end of line
             is_cont = False
@@ -99,8 +137,12 @@ class BmsParser:
                 len_m = re.search(r"\bLENGTH\s*=\s*([0-9]+)", params, re.IGNORECASE)
                 flen = int(len_m.group(1)) if len_m else 1
 
-                init_m = re.search(r"\bINITIAL\s*=\s*[\x27\x22]([^\x27\x22]*)[\x27\x22]", params, re.IGNORECASE)
-                init_text = init_m.group(1) if init_m else None
+                # Assembler literal: '' inside the quotes stands for one quote.
+                init_m = re.search(r"\bINITIAL\s*=\s*(?:'((?:[^']|'')*)'|\"([^\"]*)\")", params, re.IGNORECASE)
+                if init_m:
+                    init_text = init_m.group(1).replace("''", "'") if init_m.group(1) is not None else init_m.group(2)
+                else:
+                    init_text = None
 
                 color_m = re.search(r"\bCOLOR\s*=\s*([A-Z]+)", params, re.IGNORECASE)
                 color = color_m.group(1).upper() if color_m else "DEFAULT"

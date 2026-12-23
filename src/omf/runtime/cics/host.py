@@ -22,6 +22,12 @@ from omf.runtime.datasets.manager import DatasetManager
 FLAG_READ_UPDATE = 1
 FLAG_IMPLICIT_RID = 2
 FLAG_READ_GTEQ = 4
+FLAG_BROWSE_EQUAL = 8
+FLAG_SEND_DATAONLY = 1  # SEND MAP ... DATAONLY
+FLAG_SEND_ERASE = 2  # SEND MAP ... ERASE / ERASEAUP
+FLAG_SEND_FRSET = 4  # SEND MAP ... FRSET
+FLAG_TSQ_REWRITE = 1  # WRITEQ TS ... REWRITE
+FLAG_TSQ_NEXT = 2  # READQ TS ... NEXT
 
 
 @dataclass
@@ -44,6 +50,8 @@ class CicsSessionState:
     last_sent_map: Optional[str] = None
     last_sent_mapset: Optional[str] = None
     last_sent_data: bytes = b""
+    # FLAG_SEND_* options of the last SEND MAP (DATAONLY / ERASE / FRSET).
+    last_sent_send_flags: int = 0
     last_sent_text: str = ""
     last_received_data: bytes = b""
     input_state: CicsInputState = field(default_factory=CicsInputState)
@@ -102,6 +110,10 @@ class CicsHost:
         self._current_request_id: Optional[str] = None
 
         self.sessions: Dict[str, CicsSessionState] = {}
+        # Temporary storage queues, shared by all sessions of this region and
+        # lost when it stops (MAIN storage). _ts_next is the last item read.
+        self._ts_queues: Dict[str, List[bytes]] = {}
+        self._ts_next: Dict[str, int] = {}
         self._tls = threading.local()
         self._ddl_applied = False
         # Process-lifetime cache of GnuCOBOL program modules (path → CDLL).
@@ -166,23 +178,24 @@ class CicsHost:
             size = length if length and length > 0 else 8
             return pack_comp3(stamp, size)
 
-        # FORMATTIME — ARG1 names the output form; ARG2 is the separator when applicable
+        # FORMATTIME — ARG1 names the output form; ARG2 is the separator
+        # (blank = none, matching CICS when DATESEP/TIMESEP is not coded)
         if kind in ("MMDDYY", "DATE"):
-            s = sep if sep else "/"
+            s = sep
             text = time.strftime(f"%m{s}%d{s}%y", now)
         elif kind == "DDMMYY":
-            s = sep if sep else "/"
+            s = sep
             text = time.strftime(f"%d{s}%m{s}%y", now)
         elif kind == "YYMMDD":
-            s = sep if sep else "/"
+            s = sep
             text = time.strftime(f"%y{s}%m{s}%d", now)
         elif kind == "YYYYMMDD":
-            s = sep if sep else "/"
+            s = sep
             text = time.strftime(f"%Y{s}%m{s}%d", now)
         elif kind == "YYDDD":
             text = time.strftime("%y%j", now)
         elif kind == "TIME":
-            s = sep if sep else ":"
+            s = sep
             text = time.strftime(f"%H{s}%M{s}%S", now)
         elif kind == "DAYOFWEEK":
             # COBOL often expects PIC S9(1)/S9(4); return ASCII digit as text padded
@@ -197,9 +210,11 @@ class CicsHost:
             # Unknown / empty kind: return full stamp for diagnostics
             text = time.strftime("%Y%m%d%H%M%S", now)
 
+        # CICS stores only the formatted characters; bytes of a longer target
+        # are left as they were (MMDDYY into PIC 9(8) sets the first 6 only).
         raw = text.encode("latin-1", errors="replace")
         if length and length > 0:
-            return raw[:length].ljust(length, b" ")
+            return raw[:length]
         return raw
 
     def start(self) -> int:
@@ -527,6 +542,9 @@ class CicsHost:
             "last_sent_map": s.last_sent_map or "",
             "last_sent_mapset": s.last_sent_mapset or "",
             "last_sent_data_hex": (s.last_sent_data or b"").hex().upper(),
+            "last_sent_dataonly": bool(s.last_sent_send_flags & FLAG_SEND_DATAONLY),
+            "last_sent_erase": bool(s.last_sent_send_flags & FLAG_SEND_ERASE),
+            "last_sent_frset": bool(s.last_sent_send_flags & FLAG_SEND_FRSET),
             "last_sent_text": s.last_sent_text or "",
             "commarea_hex": (s.commarea or b"").hex().upper(),
             "resp": s.last_resp,
@@ -843,6 +861,7 @@ class CicsHost:
             s.last_sent_mapset = arg2
             s.last_sent_text = ""
             s.last_sent_data = data
+            s.last_sent_send_flags = int(flags or 0) & 7
             if arg1:
                 s.ran_screens.append(arg1.strip().upper())
             # Screen context changed; compatibility check will reject stale wrong-map input.
@@ -892,6 +911,13 @@ class CicsHost:
         if cmd_u == "READ":
             dsn = self._resolve_cics_file_dsn(arg1)
             key_str = self._normalize_vsam_key(dsn, key)
+            # An exact READ leaves RIDFLD as it was. The bridge writes the key
+            # it gets back over the RIDFLD storage, so echo only the key-length
+            # bytes RIDFLD already holds: the 32 bytes the bridge read can run
+            # past a short RIDFLD into the INTO record (a program may
+            # READ with RIDFLD = the first bytes of the INTO record) and would
+            # overwrite the record just read.
+            key = (key or b"")[:len(key_str)]
             record = self._read_record_with_key_fallback(dsn, key_str)
             if record is None and flags & FLAG_READ_GTEQ:
                 # READ GTEQ: first record whose key >= RIDFLD; RIDFLD gets the actual key.
@@ -973,11 +999,20 @@ class CicsHost:
             dsn = self._resolve_cics_file_dsn(arg1)
             key_str = self._normalize_vsam_key(dsn, key)
             items = self.dataset_manager.browse_records(dsn)
+            # GENERIC KEYLENGTH(n) arrives in LENGTH: compare only n bytes.
+            glen = length if length and 0 < length < len(key_str) else len(key_str)
+            prefix = key_str[:glen]
             idx = len(items)
             for i, (k, _payload) in enumerate(items):
-                if k >= key_str:
+                if k[:glen] >= prefix:
                     idx = i
                     break
+            if flags & FLAG_BROWSE_EQUAL and (idx >= len(items) or items[idx][0][:glen] != prefix):
+                s.browse_cursors.pop(dsn, None)
+                s.last_resp, s.last_resp2 = 13, 0
+                self._cics_trace(s, event="cics.command", cmd="STARTBR", file=arg1, dsn=dsn, key=key_str, key_len=glen, resp=13, resp2=0, count=len(items))
+                self._sync_legacy_aliases(s)
+                return (13, 0, 0, b"", b"")
             s.browse_cursors[dsn] = (idx, items)
             s.last_resp, s.last_resp2 = 0, 0
             self._cics_trace(
@@ -1339,7 +1374,14 @@ class CicsHost:
             self._sync_legacy_aliases(s)
             return (16, 0, 0, b"", b"")
 
-        # READQ / DELETEQ (minimal TD/TS)
+        if cmd_u in ("WRITEQ_TS", "READQ_TS", "DELETEQ_TS"):
+            resp, ret_len, out = self._ts_queue_command(cmd_u, arg1, arg2, flags, length, data or b"")
+            s.last_resp, s.last_resp2 = resp, 0
+            self._cics_trace(s, event="cics.command", cmd=cmd_u, queue=arg1, item=arg2, len=ret_len, resp=resp)
+            self._sync_legacy_aliases(s)
+            return (resp, 0, ret_len, out, b"")
+
+        # READQ / DELETEQ (minimal TD)
         if cmd_u.startswith("READQ_"):
             s.last_resp, s.last_resp2 = 20, 0
             self._note_not_run(s, "cics", cmd_u, "queue read not available")
@@ -1392,6 +1434,44 @@ class CicsHost:
         self._sync_legacy_aliases(s)
         return (16, 0, 0, b"", b"")
 
+    def _ts_queue_command(
+        self, cmd: str, queue: str, item: str, flags: int, length: int, data: bytes
+    ) -> Tuple[int, int, bytes]:
+        """WRITEQ/READQ/DELETEQ TS. Returns (resp, ret_len, data).
+
+        RESP: 22 LENGERR, 26 ITEMERR, 44 QIDERR. ret_len is the item number
+        for WRITEQ and the item's full length for READQ.
+        """
+        items = self._ts_queues.get(queue)
+        number = int(item) if item.strip().isdigit() else 0
+        if cmd == "WRITEQ_TS":
+            record = data[:length] if length > 0 else data
+            if flags & FLAG_TSQ_REWRITE:
+                if items is None:
+                    return (44, 0, b"")
+                if not 1 <= number <= len(items):
+                    return (26, 0, b"")
+                items[number - 1] = record
+                return (0, number, b"")
+            items = self._ts_queues.setdefault(queue, [])
+            items.append(record)
+            return (0, len(items), b"")
+        if items is None:
+            return (44, 0, b"")
+        if cmd == "DELETEQ_TS":
+            del self._ts_queues[queue]
+            self._ts_next.pop(queue, None)
+            return (0, 0, b"")
+        if flags & FLAG_TSQ_NEXT:
+            number = self._ts_next.get(queue, 0) + 1
+        if not 1 <= number <= len(items):
+            return (26, 0, b"")
+        self._ts_next[queue] = number
+        record = items[number - 1]
+        if length > 0 and len(record) > length:
+            return (22, len(record), record[:length])
+        return (0, len(record), record)
+
     def _resolve_cics_file_dsn(self, file_id: str) -> str:
         fid = (file_id or "").upper().strip()
         fres = self.air.cics_files.get(fid)
@@ -1427,6 +1507,7 @@ class CicsHost:
         except Exception:
             key_str = str(key)
 
+        raw_key_str = key_str
         # Strip NULs introduced by bridge padding/overreads
         if "\x00" in key_str:
             key_str = key_str.split("\x00", 1)[0]
@@ -1457,7 +1538,17 @@ class CicsHost:
             except Exception:
                 pass
 
-        if key_len > 0:
+        if key_len > 0 and len(raw_key_str) >= key_len and raw_key_str[:key_len] == "\x00" * key_len:
+            # A RIDFLD of LOW-VALUES is a real key, not bridge padding: KSDS files
+            # often hold an all-LOW-VALUES control record that programs READ
+            # (and REWRITE) by that key.
+            key_str = raw_key_str[:key_len]
+        elif key_len > 0 and len(raw_key_str) >= key_len and raw_key_str[:key_len].rstrip("\x00") != raw_key_str[:key_len].split("\x00", 1)[0]:
+            # A NUL followed by more key data is a binary key byte (packed or
+            # COMP fields), not padding: e.g. a key that ends in a COMP-3
+            # date and suffix (+001 packs to X'001C').
+            key_str = raw_key_str[:key_len]
+        elif key_len > 0:
             # Use exact key-length slice; if shorter, pad with spaces (common for character keys)
             key_str = key_str[:key_len].ljust(key_len, " ")
         else:

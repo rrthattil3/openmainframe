@@ -495,7 +495,10 @@ class Terminal3270App(App):
         if matched_map:
             self.current_bms_map = matched_map
             self.last_sent_map_data = sent_data
-            self.screen_buf.load_bms_map(matched_map, sent_data)
+            self.screen_buf.load_bms_map(matched_map, sent_data, dataonly=bool(state.get("last_sent_dataonly")),
+                erase=bool(state.get("last_sent_erase", True)),
+                frset=bool(state.get("last_sent_frset")),
+            )
             self._reset_field_state()
             # Seed displayed values so FSET/select chars survive confirm without retype
             for field in self.screen_buf.editable_fields:
@@ -507,6 +510,7 @@ class Terminal3270App(App):
             self.current_bms_map = None
             self.last_sent_map_data = b""
             self.screen_buf.clear()
+            self.screen_buf.field_state, self.screen_buf._state_map = {}, None  # map no longer on screen
             if sent_text:
                 for i, line in enumerate(str(sent_text).splitlines()[:24]):
                     self.screen_buf.set_text(i, 0, line[:80], color="green")
