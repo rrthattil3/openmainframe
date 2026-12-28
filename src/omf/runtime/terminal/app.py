@@ -85,6 +85,7 @@ class CicsTerminalClient:
             base_dir=self.base_dir,
             build_dir=build_dir,
             spool_dir=spool_dir,
+            config=self.config,
         )
 
         def _submit_intrdr_jcl(jcl_text: str) -> None:

@@ -1,6 +1,6 @@
 """Normalize librarian include directives to standard COBOL COPY.
 
-Supported (evidenced): Panvalet ++INCLUDE name and Librarian -INC name.
+Supported (evidenced/common): Panvalet ++INCLUDE name, ++COPY name, Librarian -INC name.
 Only rewrites in staged compiler intermediates (caller controls usage).
 Unresolved/ambiguous forms are left untouched.
 """
@@ -13,8 +13,9 @@ from typing import List, Tuple
 from omf.transform.format import split_source_lines
 
 
-_PLUS_INCLUDE_RE = re.compile(r"^(\s*)\+\+INCLUDE\s+([A-Z0-9_$#@.-]+)\s*$", re.IGNORECASE)
-_MINUS_INC_RE = re.compile(r"^(\s*)-INC\s+([A-Z0-9_$#@.-]+)\s*$", re.IGNORECASE)
+# Allow trailing comment text after member name (common in Panvalet/Librarian listings).
+_PLUS_INCLUDE_RE = re.compile(r"^(\s*)\+\+(?:INCLUDE|COPY)\s+([A-Z0-9_$#@.-]+)\b", re.IGNORECASE)
+_MINUS_INC_RE = re.compile(r"^(\s*)-INC\s+([A-Z0-9_$#@.-]+)\b", re.IGNORECASE)
 
 
 def _to_copy_line(indent: str, member: str, suffix: str = "") -> str:

@@ -22,12 +22,16 @@ from omf.transform.format import split_source_lines
 COBC_NOT_RESERVED = (
     "COMP-0", "COMP-6", "COMP-9", "COMP-10", "COMP-15", "COMP-N", "COMP-X",
     "COMPUTATIONAL-0", "COMPUTATIONAL-6", "COMPUTATIONAL-N", "COMPUTATIONAL-X",
-    "SORT-CORE-SIZE", "SORT-MESSAGE",
+    "SORT-CORE-SIZE", "SORT-FILE-SIZE", "SORT-MODE-SIZE", "SORT-MESSAGE", "SORT-CONTROL",
 )
 
 _SORT_REGISTERS = {
     "SORT-CORE-SIZE": "       01  SORT-CORE-SIZE GLOBAL PIC S9(8) BINARY VALUE ZERO.",
+    "SORT-FILE-SIZE": "       01  SORT-FILE-SIZE GLOBAL PIC S9(8) BINARY VALUE ZERO.",
+    "SORT-MODE-SIZE": "       01  SORT-MODE-SIZE GLOBAL PIC S9(5) BINARY VALUE ZERO.",
     "SORT-MESSAGE": "       01  SORT-MESSAGE GLOBAL PIC X(8) VALUE 'SYSOUT'.",
+    # Compile-compatibility declaration: IBM special register; value is not used by OMF sort runtime.
+    "SORT-CONTROL": "       01  SORT-CONTROL GLOBAL PIC X(8) VALUE SPACES.",
 }
 
 # Words that end the assignment-name list of an ASSIGN clause.

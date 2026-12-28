@@ -6,6 +6,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from omf.preproc.signature import clean_exec_statement
+from omf.transform.format import wrap_fixed_format_text
 
 
 class SqlTranslator:
@@ -190,7 +191,7 @@ class SqlTranslator:
                 translated = cls._inject_interface(translated)
         elif "CALL 'OMFSQL'" in translated or "OMF-SQL-OP" in translated:
             translated = cls._inject_interface(translated)
-        return translated, reports
+        return wrap_fixed_format_text(translated), reports
 
     @staticmethod
     def _inject_interface(source_code: str) -> str:

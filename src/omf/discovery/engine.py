@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Set
 
 from omf.config.schema import OMFConfig
 from omf.discovery.bms.parser import BmsParser
-from omf.discovery.cics_resources.crb import parse_crb_file
+from omf.discovery.cics_resources.crb import parse_crb_file, parse_crb_file_full
 from omf.discovery.cics_resources.parser import CsdParser
 from omf.discovery.cobol.scanner import CobolScanner
 from omf.discovery.datasets.parser import DatasetCatalogParser
@@ -86,6 +86,65 @@ class DiscoveryEngine:
         if len(children) >= 2:
             raise MultiApplicationRootError(Path(source_root), children)
 
+    # Folder name -> canonical extension for folder-scan mode.
+    _FOLDER_EXT = {
+        "cbl": ".cbl", "cob": ".cbl", "cobol": ".cbl", "program": ".cbl", "programs": ".cbl",
+        "cpy": ".cpy", "copy": ".cpy", "copybook": ".cpy", "copybooks": ".cpy", "copylib": ".cpy",
+        "jcl": ".jcl", "jobs": ".jcl", "job": ".jcl",
+        "prc": ".prc", "proc": ".prc", "procs": ".prc",
+        "bms": ".bms", "map": ".bms", "maps": ".bms", "mapset": ".bms", "mapsets": ".bms",
+        "ddl": ".ddl", "dcl": ".dcl", "dclgen": ".dcl",
+        "asm": ".asm", "assembler": ".asm", "mac": ".mac", "macro": ".mac",
+        "sas": ".sas", "ezt": ".ezt", "easytrieve": ".ezt",
+        "ctl": ".ctl", "control": ".ctl",
+    }
+    _KNOWN_EXTS = {
+        ".cbl", ".cob", ".cobol", ".cpy", ".copy", ".jcl", ".prc", ".bms", ".csd",
+        ".ddl", ".dcl", ".dbd", ".psb", ".asm", ".mac", ".ps", ".dat", ".txt", ".data",
+        ".sql", ".ctl", ".sas", ".ezt", ".ez", ".xml", ".json", ".yaml", ".yml", ".md",
+        ".csv", ".tsv", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".zip", ".gz", ".jar",
+        ".class", ".exe", ".dll", ".so", ".dylib", ".py", ".sh", ".bat", ".toml",
+    }
+
+    def _folder_scan_rename(self, all_files: List[Path]) -> List[Path]:
+        """In folder-scan mode, rename extensionless files in known folders in-place.
+
+        User-approved source mutation for this mode.
+        """
+        if not bool(getattr(self.config.application, "folder_scan", False)):
+            return all_files
+        renamed: List[Path] = []
+        for p in all_files:
+            new_path = p
+            try:
+                if not p.is_file():
+                    renamed.append(p); continue
+                ext = p.suffix.lower()
+                # leave files that already have an extension
+                if ext:
+                    renamed.append(p); continue
+                # determine by parent folder name
+                folder = p.parent.name.lower()
+                target_ext = self._FOLDER_EXT.get(folder)
+                if not target_ext:
+                    # also try grandparent folder hints (e.g. src/cbl/NAME)
+                    parts = [x.lower() for x in p.parts]
+                    for part in reversed(parts[:-1]):
+                        if part in self._FOLDER_EXT:
+                            target_ext = self._FOLDER_EXT[part]
+                            break
+                if not target_ext:
+                    renamed.append(p); continue
+                candidate = p.with_name(p.name + target_ext)
+                if candidate.exists():
+                    renamed.append(p); continue
+                p.rename(candidate)
+                new_path = candidate
+            except Exception:
+                new_path = p
+            renamed.append(new_path)
+        return renamed
+
     def discover(self) -> AIRModel:
         self.assert_single_application(self.source_root)
         from omf.config.manager import ConfigManager
@@ -107,6 +166,9 @@ class DiscoveryEngine:
                 p = Path(root) / f
                 all_files.append(p)
 
+        # Optional folder-scan mode: normalize extensionless files by folder (in-place).
+        all_files = self._folder_scan_rename(all_files)
+
         for p in all_files:
             rel = str(p.relative_to(self.source_root))
             try:
@@ -127,13 +189,29 @@ class DiscoveryEngine:
         for p in all_files:
             ext = p.suffix.lower()
             if ext == ".csd":
-                txs, cfiles, tdqs, msets = CsdParser.parse_file(str(p))
-                for tx in txs:
+                r = CsdParser.parse_file_full(str(p))
+                for tx in r.transactions:
                     air.transactions[tx.trans_id] = tx
-                for cf in cfiles:
+                for cf in r.files:
                     air.cics_files[cf.file_name] = cf
-                for tdq in tdqs:
+                for tdq in r.tdqueues:
                     air.cics_tdqueues[tdq.queue_name] = tdq
+                for pr in r.programs:
+                    if pr.name not in air.cics_programs:
+                        air.cics_programs[pr.name] = pr
+                for de in r.db2entries:
+                    if de.name not in air.cics_db2entries:
+                        air.cics_db2entries[de.name] = de
+                for dt in r.db2trans:
+                    if dt.name not in air.cics_db2trans:
+                        air.cics_db2trans[dt.name] = dt
+                for lib in getattr(r, "libraries", []):
+                    if lib.name not in air.cics_libraries:
+                        air.cics_libraries[lib.name] = lib
+                for gr in getattr(r, "resources", []):
+                    k = f"{gr.resource_type}:{gr.name}"
+                    if k not in air.cics_resources:
+                        air.cics_resources[k] = gr
 
         for p in all_files:
             ext = p.suffix.lower()
@@ -150,16 +228,25 @@ class DiscoveryEngine:
                 looks_crb = "resourceDefinitions" in probe or "transaction:" in probe
             if not looks_crb:
                 continue
-            txs, cfiles, tdqs, msets = parse_crb_file(str(p))
-            for tx in txs:
+            r = parse_crb_file_full(str(p))
+            for tx in r.transactions:
                 if tx.trans_id not in air.transactions:
                     air.transactions[tx.trans_id] = tx
-            for cf in cfiles:
+            for cf in r.files:
                 if cf.file_name not in air.cics_files:
                     air.cics_files[cf.file_name] = cf
-            for tdq in tdqs:
+            for tdq in r.tdqueues:
                 if tdq.queue_name not in air.cics_tdqueues:
                     air.cics_tdqueues[tdq.queue_name] = tdq
+            for pr in r.programs:
+                if pr.name not in air.cics_programs:
+                    air.cics_programs[pr.name] = pr
+            for de in r.db2entries:
+                if de.name not in air.cics_db2entries:
+                    air.cics_db2entries[de.name] = de
+            for dt in r.db2trans:
+                if dt.name not in air.cics_db2trans:
+                    air.cics_db2trans[dt.name] = dt
 
         # 3. Parse BMS mapsets (physical macros first; symbolic DSECTs only when no .bms)
         for p in all_files:
@@ -285,6 +372,14 @@ class DiscoveryEngine:
             if p.name.upper() == "LISTCAT.TXT":
                 datasets = DatasetCatalogParser.parse_listcat(str(p))
                 for k, v in datasets.items():
+                    air.datasets[k] = v
+        # IDCAMS DEFINE CLUSTER cards (control-card members / JCL SYSIN) supply
+        # KEYS and RECORDSIZE when no LISTCAT entry exists for the cluster.
+        for p in all_files:
+            if p.suffix.lower() not in (".ctl", ".jcl", ".prc"):
+                continue
+            for k, v in DatasetCatalogParser.parse_idcams_define_file(str(p)).items():
+                if k not in air.datasets:
                     air.datasets[k] = v
 
         # 8. Inventory Copybooks
@@ -493,5 +588,32 @@ class DiscoveryEngine:
             return "sql"
         if ext == ".ctl":
             return "control_cards"
+        if ext in (".sas",):
+            return "sas"
+        if ext in (".ezt", ".ez", ".easy"):
+            return "easytrieve"
+        if ext in (".rexx", ".rex", ".exec"):
+            return "rexx"
+
+        # Conservative content sniff for extensionless/unknown files (no guessing).
+        try:
+            text = path.read_text(encoding="latin-1", errors="ignore")[:8000]
+        except Exception:
+            text = ""
+        up = text.upper()
+        if re.search(r"(?m)^\s*//[A-Z0-9$#@]+\s+(JOB|EXEC|DD|PROC|PEND)\b", up):
+            return "jcl"
+        if "IDENTIFICATION DIVISION" in up or re.search(r"(?m)^\s*ID\s+DIVISION\b", up) or re.search(r"(?m)^\s*PROGRAM-ID\s*\.", up):
+            return "cobol"
+        if re.search(r"\b(DFHMSD|DFHMDI|DFHMDF)\b", up):
+            return "bms"
+        if re.search(r"(?m)^\s*DEFINE\s+(TRANSACTION|PROGRAM|FILE|TDQUEUE|MAPSET|CONNECTION)\b", up):
+            return "csd"
+        if re.search(r"(?m)^\s*DEFINE\s+(CLUSTER|AIX|PATH)\b", up):
+            return "control_cards"
+        if re.search(r"(?m)^\s*CREATE\s+(TABLE|VIEW|INDEX)\b", up):
+            return "ddl"
+        if "EXEC SQL" in up:
+            return "sql"
         return "other"
 

@@ -337,16 +337,17 @@ class BmsParser:
                         "source_file": str(file_path),
                     })
 
-                # Batch-A field attributes: report, do not guess layout changes.
+                justify = None
                 justify_m = re.search(r"\bJUSTIFY\s*=\s*([A-Z]+)\b", params, re.IGNORECASE)
                 if justify_m:
+                    justify = justify_m.group(1).upper()
                     diagnostics.append({
-                        "kind": "bms.justify_ignored_for_layout",
+                        "kind": "bms.justify",
                         "severity": "info",
                         "map": current_map.name,
                         "field": field_name or f"FLD{len(current_map.fields)+1}",
-                        "justify": justify_m.group(1).upper(),
-                        "message": "JUSTIFY affects display alignment, not symbolic-map byte layout; no layout change applied.",
+                        "justify": justify,
+                        "message": "JUSTIFY detected; runtime applies basic left/right alignment (layout unchanged).",
                         "source_file": str(file_path),
                     })
                 for attr_kw in ("SOSI", "PS", "DBCS"):
@@ -380,6 +381,7 @@ class BmsParser:
                         occurs=occurs,
                         picin=picin,
                         picout=picout,
+                        justify=justify,
                         data_offset=getattr(current_map, "data_offset", 3),
                         block_overhead=getattr(current_map, "block_overhead", 5),
                     )

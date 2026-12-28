@@ -159,6 +159,47 @@ class CicsTdQueueResource(BaseModel):
     is_internal_reader: bool = False
 
 
+class CicsProgramResource(BaseModel):
+    name: str
+    group: Optional[str] = None
+    language: Optional[str] = None
+    transid: Optional[str] = None
+    source_file: Optional[str] = None
+
+
+class CicsDb2EntryResource(BaseModel):
+    name: str
+    group: Optional[str] = None
+    plan: Optional[str] = None
+    source_file: Optional[str] = None
+
+
+class CicsDb2TranResource(BaseModel):
+    name: str
+    group: Optional[str] = None
+    entry: Optional[str] = None
+    transid: Optional[str] = None
+    source_file: Optional[str] = None
+
+
+class CicsLibraryResource(BaseModel):
+    name: str
+    group: Optional[str] = None
+    dsname01: Optional[str] = None
+    source_file: Optional[str] = None
+
+
+class CicsGenericResource(BaseModel):
+    """Generic CICS resource captured from CSD/CRB when no specific model is needed.
+
+    This prevents discovery from silently dropping valid DEFINE resource types.
+    """
+    resource_type: str
+    name: str
+    group: Optional[str] = None
+    source_file: Optional[str] = None
+
+
 class BmsField(BaseModel):
     name: Optional[str] = None
     line: int
@@ -176,6 +217,7 @@ class BmsField(BaseModel):
     # BMS picture editing (DFHMDF PICIN/PICOUT). None means normal X(n) field.
     picin: Optional[str] = None
     picout: Optional[str] = None
+    justify: Optional[str] = None  # LEFT/RIGHT (BMS JUSTIFY)
     # Offset of I/O data within each symbolic field block. OMF-generated
     # overlays use 3 (L+A then I/O); DSATTS X(2) use 5; CardDemo-style
     # L+F+FILLER(4)+I use 7.
@@ -300,6 +342,11 @@ class AIRModel(BaseModel):
     transactions: Dict[str, CicsTransaction] = Field(default_factory=dict)
     cics_files: Dict[str, CicsFileResource] = Field(default_factory=dict)
     cics_tdqueues: Dict[str, CicsTdQueueResource] = Field(default_factory=dict)
+    cics_programs: Dict[str, CicsProgramResource] = Field(default_factory=dict)
+    cics_db2entries: Dict[str, CicsDb2EntryResource] = Field(default_factory=dict)
+    cics_db2trans: Dict[str, CicsDb2TranResource] = Field(default_factory=dict)
+    cics_libraries: Dict[str, CicsLibraryResource] = Field(default_factory=dict)
+    cics_resources: Dict[str, CicsGenericResource] = Field(default_factory=dict)
     mapsets: Dict[str, BmsMapSet] = Field(default_factory=dict)
     datasets: Dict[str, DatasetDefinition] = Field(default_factory=dict)
     db2_tables: Dict[str, Db2Table] = Field(default_factory=dict)

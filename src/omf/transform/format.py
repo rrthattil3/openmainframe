@@ -74,3 +74,82 @@ class FormatNormalizer:
             normalized_lines.append(expanded)
 
         return "\n".join(normalized_lines) + ("\n" if content.endswith("\n") else "")
+
+def wrap_fixed_format_line(line: str, limit: int = 72) -> List[str]:
+    """Wrap a generated fixed-format COBOL line to <= limit cols using continuation.
+
+    - Keeps comment/debug lines unchanged.
+    - Tries to split on spaces outside string literals.
+    - Continuation lines use column 7 '-' and indent to area B.
+    """
+    if len(line) <= limit:
+        return [line]
+    if len(line) > 6 and line[6] in ('*', '/', 'D', 'd'):
+        return [line]
+    prefix = line[:6] if len(line) >= 6 else "      "
+    out = []
+    cur = line
+    while len(cur) > limit:
+        in_quote: str | None = None
+        cut = -1
+        i = 0
+        while i < min(len(cur), limit):
+            ch = cur[i]
+            if ch in ("'", '"'):
+                if in_quote is None:
+                    in_quote = ch
+                elif in_quote == ch:
+                    # doubled quote inside literal stays in quote
+                    if i + 1 < len(cur) and cur[i + 1] == ch:
+                        i += 1
+                    else:
+                        in_quote = None
+            if in_quote is None and ch == ' ' and i >= 11:
+                cut = i
+            i += 1
+        if cut <= 11:
+            # look forward for a safe split point
+            in_quote2: str | None = None
+            j = 0
+            cut2 = -1
+            while j < len(cur):
+                ch = cur[j]
+                if ch in ("'", '"'):
+                    if in_quote2 is None:
+                        in_quote2 = ch
+                    elif in_quote2 == ch:
+                        if j + 1 < len(cur) and cur[j + 1] == ch:
+                            j += 1
+                        else:
+                            in_quote2 = None
+                if j >= limit and in_quote2 is None and ch == ' ':
+                    cut2 = j
+                    break
+                j += 1
+            cut = cut2
+        if cut <= 11:
+            # hard split (rare); avoid breaking inside quote if possible
+            out.append(cur[:limit])
+            cur = prefix + "-    " + cur[limit:].lstrip()
+            continue
+        head = cur[:cut].rstrip()
+        tail = cur[cut:].lstrip()
+        if not tail:
+            out.append(head)
+            cur = ""
+            break
+        out.append(head)
+        cur = "      -    " + tail
+    if cur:
+        out.append(cur)
+    return out
+
+
+def wrap_fixed_format_text(text: str, limit: int = 72) -> str:
+    if not text:
+        return text
+    out: List[str] = []
+    for line in split_source_lines(text):
+        out.extend(wrap_fixed_format_line(line, limit=limit))
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+

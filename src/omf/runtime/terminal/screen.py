@@ -114,7 +114,11 @@ class ScreenBuffer:
             else:
                 val = " " * flen
 
-            val = val.ljust(flen)[:flen]
+            justify = (getattr(field, "justify", None) or "").upper()
+            if justify == "RIGHT":
+                val = val.strip().rjust(flen)[:flen]
+            else:
+                val = val.ljust(flen)[:flen]
 
             value_col = c
             if symbolic_only and field.name:

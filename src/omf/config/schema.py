@@ -12,6 +12,9 @@ class ApplicationConfig(BaseModel):
     exclude_directories: List[str] = [".git", ".omf", "build", "dist", "vendor-cache", ".venv"]
     source_format: str = "auto"
     cobol_dialect: str = "auto"
+    # When true, classify files by folder name and normalize missing/wrong extensions
+    # in-place for known mainframe folders (user-approved source mutation for this mode).
+    folder_scan: bool = False
 
 
 class CompilerConfig(BaseModel):
@@ -23,6 +26,8 @@ class CompilerConfig(BaseModel):
     not_reserved: List[str] = Field(default_factory=list)
     preprocess_mode: str = "auto"  # auto | hook | staging
     keep_intermediates: bool = False
+    # Per-program compiler timeout (seconds). Prevents a stalled cobc/cc from hanging builds.
+    timeout_seconds: int = 120
 
 
 class DatabaseProviderPostgres(BaseModel):
@@ -66,6 +71,13 @@ class ToolchainsGixsql(BaseModel):
 
 class ToolchainsConfig(BaseModel):
     gixsql: ToolchainsGixsql = Field(default_factory=ToolchainsGixsql)
+
+
+class ToolsConfig(BaseModel):
+    opensas: str = "opensas"  # path to OpenSAS binary
+    easytrieve: str = ""      # optional external Easytrieve runner command/binary
+    rexx: str = "rexx"        # optional REXX interpreter (e.g. regina-rexx: rexx/regina)
+    timeout_seconds: int = 120  # external tool timeout (seconds)
 
 
 class VsamServiceConfig(BaseModel):
@@ -199,6 +211,7 @@ class OMFConfig(BaseModel):
     compiler: CompilerConfig = Field(default_factory=CompilerConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     toolchains: ToolchainsConfig = Field(default_factory=ToolchainsConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
     services: ServicesConfig = Field(default_factory=ServicesConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     terminal: TerminalConfig = Field(default_factory=TerminalConfig)

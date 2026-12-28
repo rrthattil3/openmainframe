@@ -262,7 +262,9 @@ class BuildEngine:
             except Exception:
                 pass
 
-            for prog_id, prog in self.air.programs.items():
+            total_programs = len(self.air.programs)
+            for idx, (prog_id, prog) in enumerate(self.air.programs.items(), start=1):
+                print(f"[{idx}/{total_programs}] compiling {prog_id}...", flush=True)
                 src_path = Path(getattr(prog, "source_file", ""))
                 try:
                     raw_code = src_path.read_text(encoding="latin-1")
@@ -410,7 +412,18 @@ class BuildEngine:
             source_hashes_after = self._snapshot_source_hashes()
             manifest["source_immutability"] = "passed" if source_hashes_after == source_hashes_before else "failed"
             if manifest["source_immutability"] != "passed":
-                manifest["source_mutations"] = sorted(set(source_hashes_before) ^ set(source_hashes_after))
+                before_keys = set(source_hashes_before)
+                after_keys = set(source_hashes_after)
+                changed = sorted(
+                    [p for p in (before_keys & after_keys) if source_hashes_before.get(p) != source_hashes_after.get(p)]
+                )
+                added = sorted(after_keys - before_keys)
+                removed = sorted(before_keys - after_keys)
+                manifest["source_mutations"] = {
+                    "changed": changed,
+                    "added": added,
+                    "removed": removed,
+                }
 
             self._write_compatibility_report(manifest, reports_dir)
             self._write_keymap_report(reports_dir)
@@ -418,7 +431,16 @@ class BuildEngine:
             manifest["duration_seconds"] = round(time.time() - start_time, 2)
 
             if manifest["source_immutability"] != "passed":
-                raise RuntimeError("Application source hashes changed during build; refusing to publish artifacts.")
+                muts = manifest.get("source_mutations") or {}
+                changed = (muts.get("changed") or [])[:10]
+                added = (muts.get("added") or [])[:10]
+                removed = (muts.get("removed") or [])[:10]
+                details = []
+                if changed: details.append("changed=" + ", ".join(changed))
+                if added: details.append("added=" + ", ".join(added))
+                if removed: details.append("removed=" + ", ".join(removed))
+                suffix = (" (" + "; ".join(details) + ")") if details else ""
+                raise RuntimeError("Application source hashes changed during build; refusing to publish artifacts." + suffix)
 
             # Activate staged outputs only after successful generation/compilation/reporting completes
             self._activate_staged_dirs(staging_gen, staging_build)
@@ -504,6 +526,17 @@ class BuildEngine:
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in exclude]
             for name in filenames:
+                # Ignore OS/editor metadata files that can change during a build (B3).
+                if (
+                    name in (".DS_Store", "Thumbs.db")
+                    or name.startswith("._")
+                    or name.startswith(".#")
+                    or name.endswith("~")
+                    or name.endswith(".swp")
+                    or name.endswith(".swo")
+                    or name.endswith(".tmp")
+                ):
+                    continue
                 path = Path(dirpath) / name
                 try:
                     hashes[str(path.resolve())] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -639,17 +672,75 @@ class BuildEngine:
             pass
         self._write_copybook_variants(gen_cpy_dir, src_path.name, content)
 
+    @staticmethod
+    def _fix_using_redefines(code: str) -> str:
+        """GnuCOBOL rejects PROCEDURE DIVISION USING item that REDEFINES another 01.
+        IBM COBOL allows it. If a USING name is an 01-level REDEFINES in LINKAGE,
+        rewrite USING to the redefined base item (deterministic, same storage).
+        """
+        if "REDEFINES" not in (code or "").upper() or "USING" not in (code or "").upper():
+            return code
+        lines = split_source_lines(code)
+        def is_comment(line: str) -> bool:
+            return len(line) >= 7 and line[6] in "*/"
+        def area(line: str) -> str:
+            return line[7:72] if len(line) > 7 else line
+        # collect 01-level REDEFINES in linkage
+        redefines = {}
+        in_linkage = False
+        for line in lines:
+            if is_comment(line): continue
+            a = area(line)
+            u = a.upper()
+            if re.search(r"\bLINKAGE\s+SECTION\b", u):
+                in_linkage = True; continue
+            if re.search(r"\bPROCEDURE\s+DIVISION\b", u):
+                in_linkage = False
+            if not in_linkage: continue
+            m = re.match(r"\s*01\s+([A-Z0-9-]+)\s+REDEFINES\s+([A-Z0-9-]+)\b", a, re.IGNORECASE)
+            if m:
+                redefines[m.group(1).upper()] = m.group(2).upper()
+        if not redefines:
+            return code
+        changed = False
+        for idx, line in enumerate(lines):
+            if is_comment(line): continue
+            a = area(line)
+            if not re.search(r"\bPROCEDURE\s+DIVISION\b", a, re.IGNORECASE) or "USING" not in a.upper():
+                continue
+            # replace USING names that are redefines
+            def repl(m):
+                name = m.group(0).upper()
+                if name in redefines:
+                    nonlocal_changed = True
+                    return redefines[name]
+                return m.group(0)
+            # simple token replacement in USING clause
+            new_a = a
+            for nm, base in redefines.items():
+                new_a = re.sub(rf"\b{re.escape(nm)}\b", base, new_a, flags=re.IGNORECASE)
+            if new_a != a:
+                lines[idx] = line[:7] + new_a + line[7+len(a):] if len(line) > 7 else new_a
+                changed = True
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "")
+
     def _apply_generic_compat_fixes(self, code: str) -> str:
         """Deterministic source-normalization fixes that preserve semantics.
 
         - Strip leading compiler-control cards (CBL/PROCESS) that GnuCOBOL rejects.
+        - Accept OS/VS COBOL VALUE ARE noise word (blank ARE, keep columns).
         - Add missing period after PROGRAM-ID. <name> when a division follows.
         - Relocate RECORD KEY names that are only defined by a WORKING-STORAGE COPY
           into the FD record layout (compiler-scoping fix; no key-length guessing).
         """
         fixed = self._strip_leading_control_cards(code)
+        fixed = self._fix_value_are(fixed)
+        fixed = self._fix_integer_division(fixed)
         fixed = self._fix_missing_program_id_period(fixed)
         fixed = self._fix_indexed_record_key_scope(fixed)
+        fixed = self._fix_using_redefines(fixed)
         return fixed
 
     def _inline_system_copybooks(self, code: str, cpy_dir: Path) -> str:
@@ -829,6 +920,125 @@ class BuildEngine:
         if (code or "").endswith("\n"):
             result += "\n"
         return result, True
+
+    @staticmethod
+    def _fix_integer_division(code: str) -> str:
+        """Give all-integer COMPUTE divisions IBM COBOL's truncating semantics.
+
+        Guarded: only when every identifier in the statement is declared as integer PIC
+        in this source, and the statement has no functions, exponents, decimal literals,
+        quotes, or subscripts.
+        """
+        if "/" not in (code or "") or not re.search(r"(?i)\bCOMPUTE\b", code):
+            return code
+        lines = split_source_lines(code)
+
+        def is_comment(line: str) -> bool:
+            return len(line) >= 7 and line[6] in "*/"
+
+        def area(line: str) -> str:
+            return line[7:72] if len(line) > 7 else ""
+
+        proc_at = next(
+            (i for i, l in enumerate(lines)
+             if not is_comment(l) and re.search(r"(?i)\bPROCEDURE\s+DIVISION\b", area(l))),
+            None,
+        )
+        if proc_at is None:
+            return code
+
+        integer: Dict[str, bool] = {}
+        decl = re.compile(r"^\s*(\d{1,2})\s+([A-Z0-9][A-Z0-9-]*)\b(.*)$", re.I)
+        pic_re = re.compile(r"\bPIC(?:TURE)?\s+(?:IS\s+)?(\S+)", re.I)
+        data = [area(l) for l in lines[:proc_at] if not is_comment(l)]
+        for i, text in enumerate(data):
+            m = decl.match(text)
+            if not m or m.group(2).upper() == "FILLER":
+                continue
+            body = m.group(3)
+            j = i + 1
+            while "." not in body.rstrip()[-1:] and j < len(data) and not decl.match(data[j]):
+                body += " " + data[j]
+                j += 1
+            pic = pic_re.search(body)
+            ok = False
+            if pic and not re.search(r"(?i)\bCOMP(?:UTATIONAL)?-[12]\b", body):
+                ok = bool(re.fullmatch(r"S?(?:9(?:\(\d+\))?)+", pic.group(1).rstrip(".").upper()))
+            name = m.group(2).upper()
+            integer[name] = integer.get(name, True) and ok
+
+        stop_words = {
+            "MOVE", "IF", "ELSE", "END-IF", "PERFORM", "COMPUTE", "ADD", "SUBTRACT",
+            "MULTIPLY", "DIVIDE", "GO", "DISPLAY", "EXEC", "CALL", "SET", "INITIALIZE",
+            "EVALUATE", "WHEN", "END-EVALUATE", "END-COMPUTE", "STRING", "UNSTRING",
+            "READ", "WRITE", "REWRITE", "DELETE", "OPEN", "CLOSE", "CONTINUE", "EXIT",
+            "STOP", "GOBACK", "ACCEPT", "INSPECT", "SEARCH", "NEXT", "NOT", "ON",
+        }
+        keywords = {"COMPUTE", "ROUNDED", "ON", "SIZE", "ERROR", "NOT", "END-COMPUTE", "EQUAL"}
+        operand = r"(?:[A-Z][A-Z0-9-]*[A-Z0-9]|[A-Z]|\d+)"
+        div = re.compile(r"(=\s*|\(\s*|\s[+-]\s+)(" + operand + r")(\s*/\s*)(" + operand + r")(?!\s*[(*])", re.I)
+
+        changed = False
+        i = proc_at + 1
+        while i < len(lines):
+            if is_comment(lines[i]) or not re.search(r"(?i)\bCOMPUTE\b", area(lines[i])):
+                i += 1
+                continue
+            start = i
+            text = area(lines[i])
+            text = text[re.search(r"(?i)\bCOMPUTE\b", text).start():]
+            end = i
+            while not text.rstrip().endswith(".") and end + 1 < len(lines):
+                nxt = area(lines[end + 1])
+                if is_comment(lines[end + 1]):
+                    end += 1
+                    continue
+                first = (nxt.split() or [""])[0].upper()
+                if first in stop_words:
+                    break
+                text += " " + nxt
+                end += 1
+            i = end + 1
+            if "/" not in text or "'" in text or '"' in text or "**" in text:
+                continue
+            if re.search(r"(?i)\bFUNCTION\b", text) or re.search(r"\d[.,]\d", text):
+                continue
+            idents = [w.upper() for w in re.findall(r"(?i)\b[A-Z][A-Z0-9-]*\b", text)]
+            if any(w not in keywords and not integer.get(w, False) for w in idents):
+                continue
+            if re.search(r"(?i)[A-Z0-9]\(", text):
+                continue
+            for k in range(start, end + 1):
+                if is_comment(lines[k]):
+                    continue
+                a = area(lines[k])
+
+                def wrap(m: "re.Match[str]") -> str:
+                    rest = m.string[m.end():].strip()
+                    if m.group(1).startswith("=") and (not rest or rest.startswith(".") or rest.split()[0].upper() in keywords):
+                        return m.group(0)
+                    return f"{m.group(1)}FUNCTION INTEGER-PART({m.group(2)}{m.group(3)}{m.group(4)})"
+
+                new_a = div.sub(wrap, a)
+                if new_a == a:
+                    continue
+                head = lines[k][:7]
+                if len(new_a.rstrip()) <= 65:
+                    lines[k] = head + new_a.rstrip()
+                else:
+                    parts, cur = [], new_a.rstrip()
+                    while len(cur) > 65:
+                        cut = cur.rfind(" ", 0, 65)
+                        if cut <= 4:
+                            break
+                        parts.append(cur[:cut])
+                        cur = "    " + cur[cut:].lstrip()
+                    parts.append(cur)
+                    lines[k] = "\n".join(head + p if n == 0 else "       " + p for n, p in enumerate(parts))
+                changed = True
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "")
 
     @staticmethod
     def _fix_missing_program_id_period(code: str) -> str:
@@ -1141,7 +1351,7 @@ class BuildEngine:
             cmd.extend(["-Wl,-install_name," + str((self.build_dir / lib_name).resolve())])
         cmd.extend([str(bridge_c), str(sys_c), "-o", str(out_lib)])
         try:
-            subprocess.run(cmd, check=True, capture_output=True)
+            subprocess.run(cmd, check=True, capture_output=True, timeout=120)
         except Exception:
             # Best effort: keep build going; runtime may still work if a compatible prebuilt lib exists
             pass
@@ -1172,7 +1382,7 @@ class BuildEngine:
             out_mod = target_build_dir / f"{binding.symbol or binding.name}{mod_suffix}"
             mod_cmd = [cc, "-shared", "-fPIC", "-O2", str(impl_path)] + [str(p) for p in extra_paths] + ["-o", str(out_mod)]
             try:
-                subprocess.run(mod_cmd, check=True, capture_output=True)
+                subprocess.run(mod_cmd, check=True, capture_output=True, timeout=120)
             except subprocess.CalledProcessError as e:
                 stderr = (e.stderr or b"").decode("utf-8", errors="replace")
                 raise RuntimeError(
@@ -1319,7 +1529,18 @@ class BuildEngine:
 
         cmd.append(str(src_path))
 
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="backslashreplace")
+        timeout_s = int(getattr(getattr(self.config, "compiler", None), "timeout_seconds", 120) or 120)
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="backslashreplace",
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"cobc timed out after {timeout_s}s for {src_path.name}"
         if res.returncode == 0:
             self._ensure_module_extension_compat(out_bin, is_module=is_module)
             return True, ""
