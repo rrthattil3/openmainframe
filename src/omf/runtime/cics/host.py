@@ -21,6 +21,8 @@ from omf.runtime.datasets.manager import DatasetManager
 # OMF-CICS-FLAGS bits (translator → bridge → host).
 FLAG_READ_UPDATE = 1
 FLAG_IMPLICIT_RID = 2
+FLAG_READ_GTEQ = 4
+FLAG_READ_GENERIC = 8
 
 
 @dataclass
@@ -106,6 +108,8 @@ class CicsHost:
         # Process-lifetime cache of GnuCOBOL program modules (path → CDLL).
         # Reloading the same .dylib/.so with RTLD_GLOBAL each request corrupts libcob heap.
         self._cobol_modules: Dict[str, Any] = {}
+        # Programs currently on the native call stack (never CANCEL these).
+        self._active_programs: Dict[str, int] = {}
         self._default_session = self._get_or_create_session("default")
         from omf.runtime.ims.dli import DliService
         from omf.runtime.mq.service import MqService
@@ -163,23 +167,39 @@ class CicsHost:
             size = length if length and length > 0 else 8
             return pack_comp3(stamp, size)
 
-        # FORMATTIME — ARG1 names the output form; ARG2 is the separator when applicable
+        # FORMATTIME — ARG1 names the output form; ARG2 is the separator
+        # (blank = none, matching CICS when DATESEP/TIMESEP is not coded)
         if kind in ("MMDDYY", "DATE"):
-            s = sep if sep else "/"
+            s = sep
             text = time.strftime(f"%m{s}%d{s}%y", now)
         elif kind == "DDMMYY":
-            s = sep if sep else "/"
+            s = sep
             text = time.strftime(f"%d{s}%m{s}%y", now)
         elif kind == "YYMMDD":
-            s = sep if sep else "/"
+            s = sep
             text = time.strftime(f"%y{s}%m{s}%d", now)
         elif kind == "YYYYMMDD":
-            s = sep if sep else "/"
+            s = sep
             text = time.strftime(f"%Y{s}%m{s}%d", now)
+        elif kind == "DDMMYYYY":
+            s = sep
+            text = time.strftime(f"%d{s}%m{s}%Y", now)
+        elif kind == "MMDDYYYY":
+            s = sep
+            text = time.strftime(f"%m{s}%d{s}%Y", now)
+        elif kind == "YYDDMM":
+            s = sep
+            text = time.strftime(f"%y{s}%d{s}%m", now)
+        elif kind == "YYYYDDD":
+            text = time.strftime("%Y%j", now)
         elif kind == "YYDDD":
             text = time.strftime("%y%j", now)
+        elif kind in ("FULLDATE", "DATESTRING"):
+            # Common CICS date formats: FULLDATE=YYYYMMDD, DATESTRING=YYYYMMDD
+            s = sep
+            text = time.strftime(f"%Y{s}%m{s}%d", now) if sep else time.strftime("%Y%m%d", now)
         elif kind == "TIME":
-            s = sep if sep else ":"
+            s = sep
             text = time.strftime(f"%H{s}%M{s}%S", now)
         elif kind == "DAYOFWEEK":
             # COBOL often expects PIC S9(1)/S9(4); return ASCII digit as text padded
@@ -190,13 +210,27 @@ class CicsHost:
             text = f"{now.tm_mon:02d}"
         elif kind == "YEAR":
             text = f"{now.tm_year:04d}"
+        elif kind == "SECONDS":
+            # Seconds since midnight for TIME-like requests.
+            text = str(now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec)
+        elif kind in ("MILLISECONDS", "MILLISECS"):
+            # Local runtime has second precision; return deterministic ms value.
+            text = str((now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec) * 1000)
+        elif kind == "DAYCOUNT":
+            # Days since 0000-01-01 in local date (deterministic). CICS DAYCOUNT
+            # is days since 1900-01-01; adjust to that epoch.
+            import datetime as _dt
+            d = _dt.date(now.tm_year, now.tm_mon, now.tm_mday)
+            epoch = _dt.date(1900, 1, 1)
+            text = str((d - epoch).days)
         else:
             # Unknown / empty kind: return full stamp for diagnostics
             text = time.strftime("%Y%m%d%H%M%S", now)
 
+        # CICS stores only formatted chars; bytes beyond them in a longer target are left as-is.
         raw = text.encode("latin-1", errors="replace")
         if length and length > 0:
-            return raw[:length].ljust(length, b" ")
+            return raw[:length]
         return raw
 
     def start(self) -> int:
@@ -599,7 +633,7 @@ class CicsHost:
             if fn is None:
                 raise RuntimeError(f"Entry point '{pgm_name}' not found in module")
             prev_commarea = s.commarea
-            fn(eib_buf, comm_buf)
+            self._invoke_with_fresh_storage(mod, pgm_name, fn, eib_buf, comm_buf)
             if s.commarea is prev_commarea:
                 s.commarea = bytes(comm_buf.raw).rstrip(b"\x00")
         except Exception as e:
@@ -662,7 +696,7 @@ class CicsHost:
         fn = getattr(mod, pgm_name, None) or getattr(mod, pgm_name.lower(), None)
         if fn is None:
             raise RuntimeError(f"Entry point '{pgm_name}' not found in module")
-        fn(eib_buf, comm_buf)
+        self._invoke_with_fresh_storage(mod, pgm_name, fn, eib_buf, comm_buf)
         # If RETURN/XCTL/LINK command handlers already updated commarea, trust them.
         # Clobbering here breaks pseudo-conversational programs that RETURN a WS
         # commarea different from DFHCOMMAREA (EF-4 double-enter).
@@ -701,6 +735,32 @@ class CicsHost:
                 return c
         return None
 
+
+    def _invoke_with_fresh_storage(self, mod: Any, pgm_name: str, fn: Any, eib_buf: Any, comm_buf: Any) -> None:
+        """Run a program entry with CICS task semantics for WORKING-STORAGE.
+
+        Cached GnuCOBOL modules keep WORKING-STORAGE across calls. CICS expects a
+        fresh copy per task/LINK. ``cob_cancel`` re-initializes WORKING-STORAGE on
+        next entry. A program already on the call stack is not cancelled.
+        """
+        key = (pgm_name or "").upper()
+        if not self._active_programs.get(key):
+            cancel = getattr(mod, "cob_cancel", None)
+            if cancel is not None:
+                try:
+                    import ctypes
+                    cancel.argtypes = [ctypes.c_char_p]
+                    cancel.restype = None
+                    cancel(key.encode("latin-1"))
+                except Exception:
+                    pass
+        self._active_programs[key] = self._active_programs.get(key, 0) + 1
+        try:
+            fn(eib_buf, comm_buf)
+        finally:
+            self._active_programs[key] -= 1
+            if self._active_programs[key] <= 0:
+                self._active_programs.pop(key, None)
     def _load_program_module(self, mod_file: Path) -> Any:
         """Load a GnuCOBOL program module once per process; reuse the CDLL handle."""
         import ctypes
@@ -790,6 +850,9 @@ class CicsHost:
         """Dispatches CICS command and returns (resp, resp2, ret_len, out_data, out_key)."""
         s = self._get_or_create_session(session_id or self._current_session_id or "default")
         cmd_u = (cmd or "").upper()
+        # Lifecycle safety: clear command response fields by default for each command.
+        # Handlers set specific RESP/RESP2; this prevents stale values leaking.
+        s.last_resp, s.last_resp2 = 0, 0
 
         # SEND TEXT
         if "SEND" in cmd_u and "TEXT" in cmd_u:
@@ -860,7 +923,48 @@ class CicsHost:
         if cmd_u == "READ":
             dsn = self._resolve_cics_file_dsn(arg1)
             key_str = self._normalize_vsam_key(dsn, key)
-            record = self._read_record_with_key_fallback(dsn, key_str)
+            # Optional KEYLENGTH (passed via arg2) for GENERIC reads.
+            keylen = None
+            a2_raw = (arg2 or "").strip()
+            if a2_raw:
+                try:
+                    keylen = int(a2_raw)
+                except Exception:
+                    keylen = None
+                    # Bad KEYLENGTH value -> INVREQ (do not guess).
+                    s.last_resp, s.last_resp2 = 16, 0
+                    self._note_code(s, "16")
+                    self._sync_legacy_aliases(s)
+                    return (16, 0, 0, b"", key)
+            if keylen is not None and keylen < 0:
+                s.last_resp, s.last_resp2 = 16, 0
+                self._note_code(s, "16")
+                self._sync_legacy_aliases(s)
+                return (16, 0, 0, b"", key)
+            if (flags & FLAG_READ_GENERIC) and (keylen is None or keylen == 0):
+                # GENERIC requires KEYLENGTH; without it, fail explicitly.
+                s.last_resp, s.last_resp2 = 16, 0
+                self._note_code(s, "16")
+                self._sync_legacy_aliases(s)
+                return (16, 0, 0, b"", key)
+            search_key = key_str[:keylen] if (keylen is not None and keylen >= 0) else key_str
+
+            record = self._read_record_with_key_fallback(dsn, key_str) if not (flags & FLAG_READ_GENERIC) else None
+            if record is None and (flags & (FLAG_READ_GTEQ | FLAG_READ_GENERIC)):
+                # READ GTEQ/GENERIC: first record whose key >= search key (or prefix match for GENERIC).
+                try:
+                    rows = self.dataset_manager.browse_records(dsn, search_key, gteq=True)
+                except Exception:
+                    rows = []
+                if rows:
+                    cand_key, cand_rec = rows[0][0], rows[0][1]
+                    if (flags & FLAG_READ_GENERIC):
+                        if cand_key.startswith(search_key):
+                            key_str, record = cand_key, cand_rec
+                            key = key_str.encode("latin-1", errors="replace")
+                    else:
+                        key_str, record = cand_key, cand_rec
+                        key = key_str.encode("latin-1", errors="replace")
             if record is not None:
                 if flags & FLAG_READ_UPDATE:
                     s.file_records[dsn] = {"key": key_str, "for_update": True}

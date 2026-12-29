@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
+from omf.transform.format import split_source_lines
+
 
 _COMMENT_COLS = ("*", "/")
 
@@ -55,7 +57,7 @@ _LEVEL_RE = re.compile(r"^\s*(\d{1,2})\s+([A-Z0-9][A-Z0-9\-]*)?", re.IGNORECASE)
 def _logical_lines(text: str) -> List[str]:
     """Return fixed-format lines with indicator-column comments removed."""
     out: List[str] = []
-    for raw in (text or "").splitlines():
+    for raw in split_source_lines(text or ""):
         if len(raw) >= 7 and raw[6] in _COMMENT_COLS:
             continue
         out.append(raw)

@@ -4,6 +4,7 @@ import re
 from typing import Tuple
 
 from omf.preproc.signature import clean_exec_statement
+from omf.transform.format import split_source_lines, wrap_fixed_format_line, wrap_fixed_format_text
 
 
 class CicsTranslator:
@@ -66,7 +67,7 @@ class CicsTranslator:
     @classmethod
     def translate(cls, source_code: str) -> str:
         code, _reports = cls.translate_reported(source_code)
-        return code
+        return wrap_fixed_format_text(code)
 
     @classmethod
     def _apply_dfhresp(cls, source: str) -> str:
@@ -115,58 +116,105 @@ class CicsTranslator:
         )
 
     @classmethod
-    def translate_reported(cls, source_code: str):
+    def _mask_literals_and_comments(cls, source_code: str) -> str:
+        """Blank comments/string literals so EXEC CICS detection ignores dead text."""
+        out = []
+        for line in split_source_lines(source_code or ""):
+            if len(line) >= 7 and line[6] in "*/":
+                out.append(" " * len(line))
+                continue
+            chars = list(line)
+            in_str = None
+            i = 0
+            while i < len(chars):
+                ch = chars[i]
+                if in_str:
+                    if ch == in_str:
+                        if i + 1 < len(chars) and chars[i + 1] == in_str:
+                            chars[i] = " "
+                            chars[i + 1] = " "
+                            i += 2
+                            continue
+                        chars[i] = " "
+                        in_str = None
+                    else:
+                        chars[i] = " "
+                    i += 1
+                    continue
+                if ch in ("'", '"'):
+                    in_str = ch
+                    chars[i] = " "
+                    i += 1
+                    continue
+                i += 1
+            out.append("".join(chars))
+        return "\n".join(out)
+
+    @classmethod
+    def has_live_exec_cics(cls, source_code: str) -> bool:
+        return bool(re.search(r"\bEXEC\s+CICS\b", cls._mask_literals_and_comments(source_code or ""), re.IGNORECASE))
+
+    @classmethod
+    def translate_reported(cls, source_code: str, fragment: bool = False, program_uses_cics: bool = False):
+        """Translate EXEC CICS for a program or copybook fragment.
+
+        fragment=True: translate statements only; do not inject program scaffolding.
+        program_uses_cics=True: program needs CICS scaffolding even if only its
+        copybooks contain EXEC CICS.
+        """
         reports = []
-        if "EXEC CICS" not in source_code.upper():
+        live_cics = cls.has_live_exec_cics(source_code)
+        if not live_cics and not (program_uses_cics and not fragment):
             transformed = cls._apply_dfhresp(source_code)
             return cls._replace_dfhvalue(transformed, reports), reports
 
         transformed = source_code
 
-        # 1. Inject DFHEIBLK into LINKAGE SECTION
-        commarea_def = "" if "DFHCOMMAREA" in transformed.upper() else "       01  DFHCOMMAREA PIC X(1).\n"
-        link_match = re.search(r"(\bLINKAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
-        if link_match:
-            nl_idx = transformed.find("\n", link_match.end())
-            idx = nl_idx + 1 if nl_idx != -1 else link_match.end()
-            transformed = transformed[:idx] + "       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
-        else:
-            # If no linkage section, create one before PROCEDURE DIVISION (line-safe).
-            proc_match = re.search(r"(?m)^[ ]{0,6} {1,4}PROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
-            if not proc_match:
-                proc_match = re.search(r"\bPROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
-            if proc_match:
-                line_start = transformed.rfind("\n", 0, proc_match.start()) + 1
-                insert = "       LINKAGE SECTION.\n       COPY DFHEIBLK.\n" + commarea_def
-                transformed = transformed[:line_start] + insert + transformed[line_start:]
+        if not fragment:
+            # 1. Inject DFHEIBLK into LINKAGE SECTION
+            commarea_def = "" if "DFHCOMMAREA" in transformed.upper() else "       01  DFHCOMMAREA PIC X(1).\n"
+            link_match = re.search(r"(\bLINKAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
+            if link_match:
+                nl_idx = transformed.find("\n", link_match.end())
+                idx = nl_idx + 1 if nl_idx != -1 else link_match.end()
+                transformed = transformed[:idx] + "       COPY DFHEIBLK.\n" + commarea_def + transformed[idx:]
+            else:
+                # If no linkage section, create one before PROCEDURE DIVISION (line-safe).
+                proc_match = re.search(r"(?m)^[ ]{0,6} {1,4}PROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
+                if not proc_match:
+                    proc_match = re.search(r"\bPROCEDURE\s+DIVISION\b", transformed, re.IGNORECASE)
+                if proc_match:
+                    line_start = transformed.rfind("\n", 0, proc_match.start()) + 1
+                    insert = "       LINKAGE SECTION.\n       COPY DFHEIBLK.\n" + commarea_def
+                    transformed = transformed[:line_start] + insert + transformed[line_start:]
 
-        # 2. Ensure PROCEDURE DIVISION has USING DFHEIBLK DFHCOMMAREA
-        proc_div_m = re.search(r"\bPROCEDURE\s+DIVISION([^\.]*)\.", transformed, re.IGNORECASE)
-        if proc_div_m:
-            header_args = proc_div_m.group(1).upper()
-            if "USING" not in header_args:
-                transformed = re.sub(
-                    r"(\bPROCEDURE\s+DIVISION\b)(\s*\.)",
-                    r"\1 USING DFHEIBLK DFHCOMMAREA\2",
-                    transformed,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
-            elif "DFHEIBLK" not in header_args:
-                transformed = re.sub(
-                    r"(\bPROCEDURE\s+DIVISION\s+USING\s+)",
-                    r"\1DFHEIBLK ",
-                    transformed,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
+            # 2. Ensure PROCEDURE DIVISION has USING DFHEIBLK DFHCOMMAREA
+            proc_div_m = re.search(r"\bPROCEDURE\s+DIVISION([^\.]*)\.", transformed, re.IGNORECASE)
+            if proc_div_m:
+                header_args = proc_div_m.group(1).upper()
+                if "USING" not in header_args:
+                    transformed = re.sub(
+                        r"(\bPROCEDURE\s+DIVISION\b)(\s*\.)",
+                        r"\1 USING DFHEIBLK DFHCOMMAREA\2",
+                        transformed,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                elif "DFHEIBLK" not in header_args:
+                    transformed = re.sub(
+                        r"(\bPROCEDURE\s+DIVISION\s+USING\s+)",
+                        r"\1DFHEIBLK ",
+                        transformed,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
 
-        # 3. Inject interface block in WORKING-STORAGE SECTION
-        ws_match = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
-        if ws_match:
-            nl_idx = transformed.find("\n", ws_match.end())
-            idx = nl_idx + 1 if nl_idx != -1 else ws_match.end()
-            transformed = transformed[:idx] + cls.INTERFACE_BLOCK + "\n" + transformed[idx:]
+            # 3. Inject interface block in WORKING-STORAGE SECTION
+            ws_match = re.search(r"(\bWORKING-STORAGE\s+SECTION\s*\.)", transformed, re.IGNORECASE)
+            if ws_match:
+                nl_idx = transformed.find("\n", ws_match.end())
+                idx = nl_idx + 1 if nl_idx != -1 else ws_match.end()
+                transformed = transformed[:idx] + cls.INTERFACE_BLOCK + "\n" + transformed[idx:]
 
         # 4. Replace each EXEC CICS ... END-EXEC block.
         # Match on a copy with literals and comments blanked so a string such as
@@ -176,7 +224,9 @@ class CicsTranslator:
 
         # 5. Replace DFHRESP(identifier) with numeric value
         transformed = cls._apply_dfhresp(transformed)
-        return cls._replace_dfhvalue(transformed, reports), reports
+        transformed = cls._replace_dfhvalue(transformed, reports)
+        transformed = wrap_fixed_format_text(transformed)
+        return transformed, reports
 
     @classmethod
     def _scan_handle_handlers(cls, source: str):
@@ -370,7 +420,7 @@ class CicsTranslator:
         col 72 and GnuCOBOL will ignore the truncated tail. We cap/rebase indentation to keep
         generated lines fixed-format-safe.
         """
-        lines = translated.splitlines()
+        lines = split_source_lines(translated)
         if not lines:
             return translated
         # Strip common leading whitespace from generated block.
@@ -461,7 +511,7 @@ class CicsTranslator:
             if translated.rstrip().endswith("GOBACK"):
                 if dot:
                     goback_indent = " " * 11
-                    for line in reversed(translated.splitlines()):
+                    for line in reversed(split_source_lines(translated)):
                         if line.strip():
                             goback_indent = line[: len(line) - len(line.lstrip(" "))]
                             break
@@ -505,10 +555,14 @@ class CicsTranslator:
 
     @classmethod
     def _ensure_fixed_format_safe(cls, translated: str) -> str:
-        """Rewrite over-long MOVE … TO OMF-CICS-LEN lines so cobc fixed format keeps LEN."""
+        """Ensure generated fixed-format COBOL lines do not overflow col 72.
+
+        Handles known MOVE ... TO OMF-CICS-LEN case, then applies a generic
+        shared continuation wrapper for any other long procedural lines.
+        """
         out_lines = []
-        for line in (translated or "").splitlines():
-            if len(line) <= 72 or "OMF-CICS-LEN" not in line:
+        for line in split_source_lines(translated or ""):
+            if len(line) <= 72:
                 out_lines.append(line)
                 continue
             m = re.match(
@@ -516,10 +570,10 @@ class CicsTranslator:
                 line,
                 re.IGNORECASE,
             )
-            if not m:
-                out_lines.append(line)
+            if m:
+                out_lines.extend(split_source_lines(cls._format_len_move(m.group(2), m.group(3).upper())))
                 continue
-            out_lines.append(cls._format_len_move(m.group(2), m.group(3).upper()))
+            out_lines.extend(wrap_fixed_format_line(line, 72))
         return "\n".join(out_lines)
 
     @classmethod
@@ -530,25 +584,21 @@ class CicsTranslator:
         TIME, DATESEP, TIMESEP (separators via ARG2). Never drops requested
         output targets — each named host variable gets its own fill call.
         """
-        date_sep = "/"
-        time_sep = ":"
-        ds = cls._extract_paren_arg(stmt, "DATESEP")
-        if ds is not None:
-            tok = ds.strip()
-            if (tok.startswith("'") and tok.endswith("'")) or (tok.startswith('"') and tok.endswith('"')):
-                date_sep = tok[1:-1][:1] or "/"
-            elif not tok:
-                date_sep = "/"
-        # Bare TIMESEP (no paren) means default ':'
-        ts = cls._extract_paren_arg(stmt, "TIMESEP")
-        if ts is not None:
-            tok = ts.strip()
-            if (tok.startswith("'") and tok.endswith("'")) or (tok.startswith('"') and tok.endswith('"')):
-                time_sep = tok[1:-1][:1] or ":"
-            elif not tok:
-                time_sep = ":"
-        elif re.search(r"\bTIMESEP\b", stmt or "", re.IGNORECASE):
-            time_sep = ":"
+        # CICS inserts separators only when DATESEP / TIMESEP is coded:
+        # MMDDYY(x) alone yields "mmddyy"; bare DATESEP means '/', bare TIMESEP means ':'.
+        def _sep(keyword: str, default: str) -> str:
+            arg = cls._extract_paren_arg(stmt, keyword)
+            if arg is not None:
+                tok = arg.strip()
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "'\"":
+                    return tok[1:-1][:1] or default
+                return default
+            if re.search(r"\b" + keyword + r"\b", stmt or "", re.IGNORECASE):
+                return default
+            return ""
+
+        date_sep = _sep("DATESEP", "/")
+        time_sep = _sep("TIMESEP", ":")
 
         # (keyword, host_var, sep_for_arg2)
         outputs = []
@@ -558,11 +608,21 @@ class CicsTranslator:
             "YYMMDD",
             "YYYYMMDD",
             "YYDDD",
+            "DDMMYYYY",
+            "MMDDYYYY",
+            "YYDDMM",
+            "YYYYDDD",
+            "FULLDATE",
+            "DATESTRING",
             "DATE",
             "DAYOFWEEK",
             "DAYOFMONTH",
             "MONTHOFYEAR",
             "YEAR",
+            "DAYCOUNT",
+            "SECONDS",
+            "MILLISECONDS",
+            "MILLISECS",
         ):
             target = cls._extract_paren_arg(stmt, kw)
             if target:
@@ -589,11 +649,15 @@ class CicsTranslator:
 
         blocks = []
         for kw, target, sep in outputs:
-            sep_lit = sep.replace('"', '""')
+            sep_move = (
+                f'MOVE "{sep.replace(chr(34), chr(34) * 2)}" TO OMF-CICS-ARG2'
+                if sep
+                else "MOVE SPACES TO OMF-CICS-ARG2"
+            )
             blocks.append(
                 f"""           MOVE "FORMATTIME" TO OMF-CICS-CMD
            MOVE "{kw}" TO OMF-CICS-ARG1
-           MOVE "{sep_lit}" TO OMF-CICS-ARG2
+           {sep_move}
            MOVE LENGTH OF {target} TO OMF-CICS-LEN
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
@@ -781,6 +845,11 @@ class CicsTranslator:
 
         # READ DATASET/FILE
         if "READ" in verb and "READNEXT" not in verb and "READPREV" not in verb and ("DATASET" in norm_stmt or "FILE" in norm_stmt):
+            # Unsupported options that would change read semantics if ignored.
+            if re.search(r"\b(RBA|RRN|XRBA|SYSID)\b", stmt, flags=re.IGNORECASE):
+                return f"""           MOVE "READ" TO OMF-CICS-CMD
+           MOVE 16 TO OMF-CICS-RESP
+           MOVE 0 TO OMF-CICS-RESP2"""
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
             raw_into = cls._extract_paren_arg(stmt, "INTO")
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
@@ -788,12 +857,21 @@ class CicsTranslator:
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
             into_buf = raw_into.strip().upper() if raw_into else "OMF-CICS-DUMMY-BUF"
             rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
-            # FLAG_READ_UPDATE=1 so runtime can track current record for DELETE/REWRITE.
-            update_flag = "1" if re.search(r"\bUPDATE\b", stmt, flags=re.IGNORECASE) else "0"
+            keylen_raw = cls._extract_paren_arg(stmt, "KEYLENGTH")
+            keylen_arg = cls._arg_value(keylen_raw) if keylen_raw else "SPACES"
+            # FLAG_READ_UPDATE=1, FLAG_READ_GTEQ=4, FLAG_READ_GENERIC=8
+            read_flags = 0
+            if re.search(r"\bUPDATE\b", stmt, flags=re.IGNORECASE):
+                read_flags |= 1
+            if re.search(r"\bGTEQ\b", stmt, flags=re.IGNORECASE):
+                read_flags |= 4
+            if re.search(r"\bGENERIC\b", stmt, flags=re.IGNORECASE):
+                read_flags |= 8
+            update_flag = str(read_flags)
 
             return f"""           MOVE "READ" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1
-           MOVE SPACES TO OMF-CICS-ARG2
+           MOVE {keylen_arg} TO OMF-CICS-ARG2
            MOVE LENGTH OF {into_buf} TO OMF-CICS-LEN
            MOVE {update_flag} TO OMF-CICS-FLAGS
            CALL 'OMFCICS' USING
@@ -809,6 +887,10 @@ class CicsTranslator:
 
         # WRITE DATASET/FILE
         if "WRITE" in verb and ("DATASET" in norm_stmt or "FILE" in norm_stmt):
+            if re.search(r"\b(RBA|RRN|XRBA|SYSID)\b", stmt, flags=re.IGNORECASE):
+                return """           MOVE \"WRITE\" TO OMF-CICS-CMD
+           MOVE 16 TO OMF-CICS-RESP
+           MOVE 0 TO OMF-CICS-RESP2"""
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
             raw_from = cls._extract_paren_arg(stmt, "FROM")
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
@@ -834,6 +916,10 @@ class CicsTranslator:
 
         # REWRITE DATASET/FILE
         if "REWRITE" in verb:
+            if re.search(r"\b(RBA|RRN|XRBA|SYSID)\b", stmt, flags=re.IGNORECASE):
+                return """           MOVE \"REWRITE\" TO OMF-CICS-CMD
+           MOVE 16 TO OMF-CICS-RESP
+           MOVE 0 TO OMF-CICS-RESP2"""
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
             raw_from = cls._extract_paren_arg(stmt, "FROM")
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
@@ -861,6 +947,10 @@ class CicsTranslator:
 
         # DELETE DATASET/FILE
         if "DELETE" in verb and ("DATASET" in norm_stmt or "FILE" in norm_stmt):
+            if re.search(r"\b(RBA|RRN|XRBA|SYSID)\b", stmt, flags=re.IGNORECASE):
+                return """           MOVE \"DELETE\" TO OMF-CICS-CMD
+           MOVE 16 TO OMF-CICS-RESP
+           MOVE 0 TO OMF-CICS-RESP2"""
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
@@ -883,6 +973,10 @@ class CicsTranslator:
 
         # STARTBR
         if "STARTBR" in norm_stmt:
+            if re.search(r"\b(RBA|RRN|XRBA|SYSID)\b", stmt, flags=re.IGNORECASE):
+                return """           MOVE \"STARTBR\" TO OMF-CICS-CMD
+           MOVE 16 TO OMF-CICS-RESP
+           MOVE 0 TO OMF-CICS-RESP2"""
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
@@ -1089,7 +1183,9 @@ class CicsTranslator:
                BY REFERENCE OMF-CICS-RESP
                BY REFERENCE OMF-CICS-RESP2
            IF OMF-CICS-RESP = 0
-              CALL OMF-CICS-ARG1 USING DFHEIBLK {comm}
+              CALL OMF-CICS-ARG1 USING
+                  BY REFERENCE DFHEIBLK
+                  BY REFERENCE {comm}
               MOVE "LINKEND" TO OMF-CICS-CMD
               CALL 'OMFCICS' USING
                   BY REFERENCE OMF-CICS-CMD

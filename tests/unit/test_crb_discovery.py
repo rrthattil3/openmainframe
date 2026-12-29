@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from omf.discovery.cics_resources.crb import parse_crb_text
+from omf.discovery.cics_resources.crb import parse_crb_text, parse_crb_text_full
 from omf.discovery.engine import DiscoveryEngine
 
 
@@ -35,6 +35,31 @@ def test_parse_crb_transactions_without_pyyaml_shape():
     assert by_id["EPSP"].group == "EPSMTM"
     assert "EPSL" in by_id
     assert "EPSMORT" in mapsets
+
+    # Evidenced CRB gap: PROGRAM resources must also be discovered.
+    r = parse_crb_text_full(_CRB, source="cics-resourcesDef.yaml")
+    progs = {p.name: p for p in r.programs}
+    assert "EPSCMORT" in progs
+    assert progs["EPSCMORT"].language == "COBOL"
+    assert progs["EPSCMORT"].group == "EPSMTM"
+
+
+def test_parse_crb_captures_unknown_resource_kind_generically():
+    txt = """
+resourceDefinitions:
+- profile:
+    name: MYPROF
+    group: G1
+- transaction:
+    name: TRN1
+    group: G1
+    program: P1
+"""
+    r = parse_crb_text_full(txt, source="x.yaml")
+    keys = {f"{x.resource_type}:{x.name}" for x in r.resources}
+    assert "PROFILE:MYPROF" in keys
+    assert "TRANSACTION:TRN1" in keys
+
 
 
 def test_discovery_picks_up_crb_yaml(tmp_path: Path):

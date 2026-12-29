@@ -19,7 +19,7 @@ from omf.model.air import AIRModel
 from omf.preproc.abi import ABI_VERSION
 from omf.preproc.engine import PreprocessorEngine
 from omf.preproc.gnucobol import select_mechanism
-from omf.transform.format import FormatNormalizer
+from omf.transform.format import FormatNormalizer, split_source_lines
 from omf.transform.sql import SqlTranslator
 
 
@@ -106,6 +106,9 @@ class BuildEngine:
                 "source_hashes": {},
                 "intermediates": [],
                 "unresolved_constructs": [],
+                "hex_literal_rewrites": 0,
+                "assign_name_rewrites": 0,
+                "sort_register_decls": [],
                 "transform_reports": {
                     "sql": [],
                     "cics": [],
@@ -140,7 +143,7 @@ class BuildEngine:
             #    Also stage copybook-like .data members (e.g. BMS symbolic copybooks stored as *.data)
             #    when they contain COBOL data-description entries.
             def _looks_like_copybook(text: str) -> bool:
-                for line in (text or "").splitlines()[:200]:
+                for line in split_source_lines(text or "")[:200]:
                     s = line.strip()
                     if not s:
                         continue
@@ -149,6 +152,9 @@ class BuildEngine:
                     if s.upper().startswith("01 ") or s.upper().startswith("COPY "):
                         return True
                 return False
+
+            copybook_refs: Dict[str, List[str]] = {}
+            cics_copybooks: set = set()
 
             for _rel_path, file_info in self.air.source_files.items():
                 ftype = getattr(file_info, "file_type", "")
@@ -165,12 +171,26 @@ class BuildEngine:
                     if not is_data_copybook:
                         continue
                 try:
-                    raw_text = src_path.read_text(encoding="latin-1")
+                    raw_text = src_path.read_text(encoding="utf-8", errors="backslashreplace")
                     norm_text = FormatNormalizer.normalize_fixed_format(raw_text)
+                    from omf.transform.librarian import expand_librarian_includes
+
+                    norm_text, _librarian_members = expand_librarian_includes(norm_text)
+                    from omf.transform.literals import hexify_unreadable_literals
+                    norm_text, n_hex = hexify_unreadable_literals(norm_text)
+                    manifest["hex_literal_rewrites"] = int(manifest.get("hex_literal_rewrites", 0)) + n_hex
                     if not is_data_copybook and ftype not in ("copybook", "dclgen") and not _looks_like_copybook(norm_text):
                         continue
+
+                    cpy_name = src_path.stem.upper()
+                    copybook_refs[cpy_name] = self._copy_references(norm_text)
+                    from omf.transform.cics import CicsTranslator
+                    if CicsTranslator.has_live_exec_cics(norm_text):
+                        cics_copybooks.add(cpy_name)
+
                     if any(token in norm_text.upper() for token in ("EXEC SQL", "EXEC CICS", "EXEC DLI")):
-                        pre_cpy = preprocessor.preprocess(norm_text, source_path=str(src_path))
+                        # Copybooks are fragments: translate statements only, no program scaffolding.
+                        pre_cpy = preprocessor.preprocess(norm_text, source_path=str(src_path), fragment=True)
                         norm_text = pre_cpy.text
                         self._collect_preproc_reports(manifest, pre_cpy.reports)
                         if pre_cpy.unresolved:
@@ -196,6 +216,15 @@ class BuildEngine:
                         continue
                     sym_cpy = BmsParser.generate_symbolic_copybook(mset)
                     self._write_copybook_variants(gen_cpy_dir, mset.name, sym_cpy)
+                    # A9: some programs COPY the mapset by member/file name, not DFHMSD label.
+                    member_name = Path(getattr(mset, "source_file", "") or "").stem.upper()
+                    if member_name and member_name != stem:
+                        member_exists = any(
+                            (gen_cpy_dir / f"{member_name}{ext}").is_file()
+                            for ext in (".cpy", ".CPY", ".data", "")
+                        ) or any(gen_cpy_dir.glob(f"{member_name}.*"))
+                        if not member_exists:
+                            self._write_copybook_variants(gen_cpy_dir, member_name, sym_cpy)
                 except Exception:
                     continue
 
@@ -233,7 +262,9 @@ class BuildEngine:
             except Exception:
                 pass
 
-            for prog_id, prog in self.air.programs.items():
+            total_programs = len(self.air.programs)
+            for idx, (prog_id, prog) in enumerate(self.air.programs.items(), start=1):
+                print(f"[{idx}/{total_programs}] compiling {prog_id}...", flush=True)
                 src_path = Path(getattr(prog, "source_file", ""))
                 try:
                     raw_code = src_path.read_text(encoding="latin-1")
@@ -243,8 +274,48 @@ class BuildEngine:
 
                 original_hash = hashlib.sha256(raw_code.encode("latin-1", errors="replace")).hexdigest()
                 code = FormatNormalizer.normalize_fixed_format(raw_code)
+                from omf.transform.librarian import expand_librarian_includes
+
+                code, librarian_members = expand_librarian_includes(code)
+                from omf.transform.literals import hexify_unreadable_literals
+                code, n_hex = hexify_unreadable_literals(code)
+                manifest["hex_literal_rewrites"] = int(manifest.get("hex_literal_rewrites", 0)) + n_hex
+                from omf.transform.dialect import keep_first_assignment_name, declare_sort_special_registers
+                code, n_assign = keep_first_assignment_name(code)
+                manifest["assign_name_rewrites"] = int(manifest.get("assign_name_rewrites", 0)) + n_assign
+                code, sort_decls = declare_sort_special_registers(code)
+                if sort_decls:
+                    manifest.setdefault("sort_register_decls", [])
+                    for sd in sort_decls:
+                        if sd not in manifest["sort_register_decls"]:
+                            manifest["sort_register_decls"].append(sd)
                 code = self._apply_generic_compat_fixes(code)
-                pre = preprocessor.preprocess(code, source_path=str(src_path))
+
+                # A3: key by load-module/member name. If source PROGRAM-ID differs,
+                # rewrite outer PROGRAM-ID in staged intermediate so GnuCOBOL entry
+                # matches the invoked member name. Never edit app source.
+                source_program_id = (getattr(prog, "program_id", "") or prog_id).upper()
+                entry_rewrite = "not-needed"
+                if source_program_id != prog_id.upper():
+                    if not self._is_valid_cobol_program_name(prog_id):
+                        manifest["failed_programs"][prog_id] = (
+                            f"Member name '{prog_id}' is not a valid COBOL module name; "
+                            f"cannot safely map PROGRAM-ID {source_program_id} to load-module name"
+                        )
+                        continue
+                    code, done = self._set_outer_program_entry(code, source_program_id, prog_id.upper())
+                    entry_rewrite = "applied" if done else "not-applied"
+
+                from omf.transform.cics import CicsTranslator
+                refs = self._copy_references(code)
+                program_uses_cics = CicsTranslator.has_live_exec_cics(code) or any(
+                    self._includes_cics_copybook(r, copybook_refs, cics_copybooks) for r in refs
+                )
+                pre = preprocessor.preprocess(
+                    code,
+                    source_path=str(src_path),
+                    program_uses_cics=program_uses_cics,
+                )
                 code = pre.text
                 code = self._inline_system_copybooks(code, gen_cpy_dir)
                 self._collect_preproc_reports(manifest, pre.reports)
@@ -256,6 +327,8 @@ class BuildEngine:
                 intermediate_hash = hashlib.sha256(code.encode("latin-1", errors="replace")).hexdigest()
                 provenance = {
                     "program_id": prog_id,
+                    "source_program_id": source_program_id,
+                    "entry_name_rewrite": entry_rewrite,
                     "artifact_role": "compiler-intermediate",
                     "disposable": True,
                     "original_path": str(src_path),
@@ -265,15 +338,24 @@ class BuildEngine:
                     "abi_version": ABI_VERSION,
                     "preprocess_mechanism": mechanism,
                     "mapping_sources": sorted({str(r.get("mapping_source")) for r in pre.reports if r.get("mapping_source")}),
+                    "librarian_includes": librarian_members,
                 }
                 manifest["intermediates"].append(provenance)
                 manifest["source_hashes"][str(src_path)] = original_hash
+
+                if entry_rewrite == "not-applied":
+                    manifest["failed_programs"][prog_id] = (
+                        f"PROGRAM-ID {source_program_id} could not be set to load-module name "
+                        f"{prog_id} in staged intermediate (PROGRAM-ID paragraph not recognised)"
+                    )
+                    continue
 
                 success, err_msg = self._compile_cobol_program(
                     prog_id, dest_cbl, prog, bridge_lib_path, code, gen_cpy_dir, staging_build
                 )
                 if success:
                     manifest["compiled_programs"][prog_id] = {
+                        "source_program_id": source_program_id,
                         "output_binary": str(self.build_dir / prog_id),
                         "staged_output": str(staging_build / prog_id),
                         "source_hash": original_hash,
@@ -330,7 +412,18 @@ class BuildEngine:
             source_hashes_after = self._snapshot_source_hashes()
             manifest["source_immutability"] = "passed" if source_hashes_after == source_hashes_before else "failed"
             if manifest["source_immutability"] != "passed":
-                manifest["source_mutations"] = sorted(set(source_hashes_before) ^ set(source_hashes_after))
+                before_keys = set(source_hashes_before)
+                after_keys = set(source_hashes_after)
+                changed = sorted(
+                    [p for p in (before_keys & after_keys) if source_hashes_before.get(p) != source_hashes_after.get(p)]
+                )
+                added = sorted(after_keys - before_keys)
+                removed = sorted(before_keys - after_keys)
+                manifest["source_mutations"] = {
+                    "changed": changed,
+                    "added": added,
+                    "removed": removed,
+                }
 
             self._write_compatibility_report(manifest, reports_dir)
             self._write_keymap_report(reports_dir)
@@ -338,7 +431,16 @@ class BuildEngine:
             manifest["duration_seconds"] = round(time.time() - start_time, 2)
 
             if manifest["source_immutability"] != "passed":
-                raise RuntimeError("Application source hashes changed during build; refusing to publish artifacts.")
+                muts = manifest.get("source_mutations") or {}
+                changed = (muts.get("changed") or [])[:10]
+                added = (muts.get("added") or [])[:10]
+                removed = (muts.get("removed") or [])[:10]
+                details = []
+                if changed: details.append("changed=" + ", ".join(changed))
+                if added: details.append("added=" + ", ".join(added))
+                if removed: details.append("removed=" + ", ".join(removed))
+                suffix = (" (" + "; ".join(details) + ")") if details else ""
+                raise RuntimeError("Application source hashes changed during build; refusing to publish artifacts." + suffix)
 
             # Activate staged outputs only after successful generation/compilation/reporting completes
             self._activate_staged_dirs(staging_gen, staging_build)
@@ -424,12 +526,54 @@ class BuildEngine:
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in exclude]
             for name in filenames:
+                # Ignore OS/editor metadata files that can change during a build (B3).
+                if (
+                    name in (".DS_Store", "Thumbs.db")
+                    or name.startswith("._")
+                    or name.startswith(".#")
+                    or name.endswith("~")
+                    or name.endswith(".swp")
+                    or name.endswith(".swo")
+                    or name.endswith(".tmp")
+                ):
+                    continue
                 path = Path(dirpath) / name
                 try:
                     hashes[str(path.resolve())] = hashlib.sha256(path.read_bytes()).hexdigest()
                 except Exception:
                     continue
         return hashes
+
+    @staticmethod
+    def _copy_references(text: str) -> List[str]:
+        refs: List[str] = []
+        for raw in split_source_lines(text or ""):
+            line = raw
+            if len(line) > 6 and line[6] in ("*", "/"):
+                continue
+            code = line[6:72] if len(line) > 6 else line
+            for m in re.finditer(r"\bCOPY\s+([A-Z0-9_$#@.-]+)", code, re.IGNORECASE):
+                name = m.group(1).upper().rstrip(".")
+                if name and name not in refs:
+                    refs.append(name)
+        return refs
+
+    @staticmethod
+    def _includes_cics_copybook(start_name: str, refs: Dict[str, List[str]], cics_copybooks: set) -> bool:
+        seen = set()
+        stack = [start_name.upper()]
+        while stack:
+            name = stack.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            for child in refs.get(name, []):
+                cu = child.upper()
+                if cu in cics_copybooks:
+                    return True
+                if cu not in seen:
+                    stack.append(cu)
+        return False
 
     def _collect_preproc_reports(self, manifest: Dict[str, Any], reports: List[Dict[str, Any]]) -> None:
         for item in reports or []:
@@ -528,17 +672,75 @@ class BuildEngine:
             pass
         self._write_copybook_variants(gen_cpy_dir, src_path.name, content)
 
+    @staticmethod
+    def _fix_using_redefines(code: str) -> str:
+        """GnuCOBOL rejects PROCEDURE DIVISION USING item that REDEFINES another 01.
+        IBM COBOL allows it. If a USING name is an 01-level REDEFINES in LINKAGE,
+        rewrite USING to the redefined base item (deterministic, same storage).
+        """
+        if "REDEFINES" not in (code or "").upper() or "USING" not in (code or "").upper():
+            return code
+        lines = split_source_lines(code)
+        def is_comment(line: str) -> bool:
+            return len(line) >= 7 and line[6] in "*/"
+        def area(line: str) -> str:
+            return line[7:72] if len(line) > 7 else line
+        # collect 01-level REDEFINES in linkage
+        redefines = {}
+        in_linkage = False
+        for line in lines:
+            if is_comment(line): continue
+            a = area(line)
+            u = a.upper()
+            if re.search(r"\bLINKAGE\s+SECTION\b", u):
+                in_linkage = True; continue
+            if re.search(r"\bPROCEDURE\s+DIVISION\b", u):
+                in_linkage = False
+            if not in_linkage: continue
+            m = re.match(r"\s*01\s+([A-Z0-9-]+)\s+REDEFINES\s+([A-Z0-9-]+)\b", a, re.IGNORECASE)
+            if m:
+                redefines[m.group(1).upper()] = m.group(2).upper()
+        if not redefines:
+            return code
+        changed = False
+        for idx, line in enumerate(lines):
+            if is_comment(line): continue
+            a = area(line)
+            if not re.search(r"\bPROCEDURE\s+DIVISION\b", a, re.IGNORECASE) or "USING" not in a.upper():
+                continue
+            # replace USING names that are redefines
+            def repl(m):
+                name = m.group(0).upper()
+                if name in redefines:
+                    nonlocal_changed = True
+                    return redefines[name]
+                return m.group(0)
+            # simple token replacement in USING clause
+            new_a = a
+            for nm, base in redefines.items():
+                new_a = re.sub(rf"\b{re.escape(nm)}\b", base, new_a, flags=re.IGNORECASE)
+            if new_a != a:
+                lines[idx] = line[:7] + new_a + line[7+len(a):] if len(line) > 7 else new_a
+                changed = True
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "")
+
     def _apply_generic_compat_fixes(self, code: str) -> str:
         """Deterministic source-normalization fixes that preserve semantics.
 
         - Strip leading compiler-control cards (CBL/PROCESS) that GnuCOBOL rejects.
+        - Accept OS/VS COBOL VALUE ARE noise word (blank ARE, keep columns).
         - Add missing period after PROGRAM-ID. <name> when a division follows.
         - Relocate RECORD KEY names that are only defined by a WORKING-STORAGE COPY
           into the FD record layout (compiler-scoping fix; no key-length guessing).
         """
         fixed = self._strip_leading_control_cards(code)
+        fixed = self._fix_value_are(fixed)
+        fixed = self._fix_integer_division(fixed)
         fixed = self._fix_missing_program_id_period(fixed)
         fixed = self._fix_indexed_record_key_scope(fixed)
+        fixed = self._fix_using_redefines(fixed)
         return fixed
 
     def _inline_system_copybooks(self, code: str, cpy_dir: Path) -> str:
@@ -548,7 +750,7 @@ class BuildEngine:
             "CMQV","CMQMDV","CMQMD2V","CMQODV","CMQPMOV","CMQGMOV",
             "CMQTML","CMQTMV","CMQTMC2V",
         }
-        lines = (code or "").splitlines()
+        lines = split_source_lines(code or "")
         out = []
         changed = False
         i = 0
@@ -561,7 +763,7 @@ class BuildEngine:
                     content = self._read_system_copybook(name, cpy_dir)
                     if content is not None:
                         out.append(f"      *COPY {name}.")
-                        for cl in content.splitlines():
+                        for cl in split_source_lines(content):
                             out.append(cl)
                         out.append(f"      *END {name}.")
                         changed = True
@@ -588,7 +790,7 @@ class BuildEngine:
                         content = self._read_system_copybook(name, cpy_dir)
                         if content is not None:
                             out.append(f"      *COPY {name}.")
-                            for cl in content.splitlines():
+                            for cl in split_source_lines(content):
                                 out.append(cl)
                             out.append(f"      *END {name}.")
                             changed = True
@@ -620,7 +822,7 @@ class BuildEngine:
 
     @staticmethod
     def _strip_leading_control_cards(code: str) -> str:
-        lines = (code or "").splitlines()
+        lines = split_source_lines(code or "")
         i = 0
         changed = False
         # Only strip at file start / before IDENTIFICATION/ID/PROGRAM-ID.
@@ -657,12 +859,194 @@ class BuildEngine:
         return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "") if changed else code
 
     @staticmethod
+    def _is_valid_cobol_program_name(name: str) -> bool:
+        # Conservative: COBOL user-defined word / module name safe for PROGRAM-ID and file naming.
+        return bool(re.fullmatch(r"[A-Z0-9][A-Z0-9-]{0,29}", (name or "").upper()))
+
+    @staticmethod
+    def _set_outer_program_entry(code: str, old_name: str, new_name: str) -> Tuple[str, bool]:
+        """Rename outermost PROGRAM-ID (and its END PROGRAM) in a staged intermediate.
+
+        On z/OS a program is invoked by its load-module name (member name), not by
+        PROGRAM-ID. GnuCOBOL derives module entry from PROGRAM-ID, so staged copy
+        uses member name when different. Only the first live PROGRAM-ID is changed.
+        """
+        def split_source_lines(text: str) -> List[str]:
+            if text == "":
+                return []
+            parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if parts and parts[-1] == "" and text.endswith(("\n", "\r")):
+                parts = parts[:-1]
+            return parts
+
+        lines = split_source_lines(code or "")
+        pid_re = re.compile(
+            r"(\bPROGRAM-ID\s*\.?\s*)(['\"]?)" + re.escape(old_name) + r"(['\"]?)(?![A-Z0-9\-])",
+            re.IGNORECASE,
+        )
+        end_re = re.compile(
+            r"(\bEND\s+PROGRAM\s+)(['\"]?)" + re.escape(old_name) + r"(['\"]?)(?![A-Z0-9\-])",
+            re.IGNORECASE,
+        )
+
+        def _live(line: str) -> bool:
+            return not (len(line) >= 7 and line[6] in "*/")
+
+        def _fit(line: str) -> str:
+            # Keep text within col 72 when name grows (fixed format).
+            if len(line) <= 72:
+                return line
+            fitted = (line[:7] + re.sub(r" {2,}", " ", line[7:])).rstrip()
+            return fitted[:72]
+
+        applied = False
+        for idx, line in enumerate(lines):
+            if not _live(line) or "PROGRAM-ID" not in line.upper():
+                continue
+            new_line, n = pid_re.subn(lambda m: m.group(1) + m.group(2) + new_name + m.group(3), line, count=1)
+            if n:
+                lines[idx] = _fit(new_line)
+                applied = True
+            break  # only outermost PROGRAM-ID
+
+        if not applied:
+            return code, False
+
+        for idx, line in enumerate(lines):
+            if _live(line) and end_re.search(line):
+                lines[idx] = _fit(end_re.sub(lambda m: m.group(1) + m.group(2) + new_name + m.group(3), line))
+
+        result = "\n".join(lines)
+        if (code or "").endswith("\n"):
+            result += "\n"
+        return result, True
+
+    @staticmethod
+    def _fix_integer_division(code: str) -> str:
+        """Give all-integer COMPUTE divisions IBM COBOL's truncating semantics.
+
+        Guarded: only when every identifier in the statement is declared as integer PIC
+        in this source, and the statement has no functions, exponents, decimal literals,
+        quotes, or subscripts.
+        """
+        if "/" not in (code or "") or not re.search(r"(?i)\bCOMPUTE\b", code):
+            return code
+        lines = split_source_lines(code)
+
+        def is_comment(line: str) -> bool:
+            return len(line) >= 7 and line[6] in "*/"
+
+        def area(line: str) -> str:
+            return line[7:72] if len(line) > 7 else ""
+
+        proc_at = next(
+            (i for i, l in enumerate(lines)
+             if not is_comment(l) and re.search(r"(?i)\bPROCEDURE\s+DIVISION\b", area(l))),
+            None,
+        )
+        if proc_at is None:
+            return code
+
+        integer: Dict[str, bool] = {}
+        decl = re.compile(r"^\s*(\d{1,2})\s+([A-Z0-9][A-Z0-9-]*)\b(.*)$", re.I)
+        pic_re = re.compile(r"\bPIC(?:TURE)?\s+(?:IS\s+)?(\S+)", re.I)
+        data = [area(l) for l in lines[:proc_at] if not is_comment(l)]
+        for i, text in enumerate(data):
+            m = decl.match(text)
+            if not m or m.group(2).upper() == "FILLER":
+                continue
+            body = m.group(3)
+            j = i + 1
+            while "." not in body.rstrip()[-1:] and j < len(data) and not decl.match(data[j]):
+                body += " " + data[j]
+                j += 1
+            pic = pic_re.search(body)
+            ok = False
+            if pic and not re.search(r"(?i)\bCOMP(?:UTATIONAL)?-[12]\b", body):
+                ok = bool(re.fullmatch(r"S?(?:9(?:\(\d+\))?)+", pic.group(1).rstrip(".").upper()))
+            name = m.group(2).upper()
+            integer[name] = integer.get(name, True) and ok
+
+        stop_words = {
+            "MOVE", "IF", "ELSE", "END-IF", "PERFORM", "COMPUTE", "ADD", "SUBTRACT",
+            "MULTIPLY", "DIVIDE", "GO", "DISPLAY", "EXEC", "CALL", "SET", "INITIALIZE",
+            "EVALUATE", "WHEN", "END-EVALUATE", "END-COMPUTE", "STRING", "UNSTRING",
+            "READ", "WRITE", "REWRITE", "DELETE", "OPEN", "CLOSE", "CONTINUE", "EXIT",
+            "STOP", "GOBACK", "ACCEPT", "INSPECT", "SEARCH", "NEXT", "NOT", "ON",
+        }
+        keywords = {"COMPUTE", "ROUNDED", "ON", "SIZE", "ERROR", "NOT", "END-COMPUTE", "EQUAL"}
+        operand = r"(?:[A-Z][A-Z0-9-]*[A-Z0-9]|[A-Z]|\d+)"
+        div = re.compile(r"(=\s*|\(\s*|\s[+-]\s+)(" + operand + r")(\s*/\s*)(" + operand + r")(?!\s*[(*])", re.I)
+
+        changed = False
+        i = proc_at + 1
+        while i < len(lines):
+            if is_comment(lines[i]) or not re.search(r"(?i)\bCOMPUTE\b", area(lines[i])):
+                i += 1
+                continue
+            start = i
+            text = area(lines[i])
+            text = text[re.search(r"(?i)\bCOMPUTE\b", text).start():]
+            end = i
+            while not text.rstrip().endswith(".") and end + 1 < len(lines):
+                nxt = area(lines[end + 1])
+                if is_comment(lines[end + 1]):
+                    end += 1
+                    continue
+                first = (nxt.split() or [""])[0].upper()
+                if first in stop_words:
+                    break
+                text += " " + nxt
+                end += 1
+            i = end + 1
+            if "/" not in text or "'" in text or '"' in text or "**" in text:
+                continue
+            if re.search(r"(?i)\bFUNCTION\b", text) or re.search(r"\d[.,]\d", text):
+                continue
+            idents = [w.upper() for w in re.findall(r"(?i)\b[A-Z][A-Z0-9-]*\b", text)]
+            if any(w not in keywords and not integer.get(w, False) for w in idents):
+                continue
+            if re.search(r"(?i)[A-Z0-9]\(", text):
+                continue
+            for k in range(start, end + 1):
+                if is_comment(lines[k]):
+                    continue
+                a = area(lines[k])
+
+                def wrap(m: "re.Match[str]") -> str:
+                    rest = m.string[m.end():].strip()
+                    if m.group(1).startswith("=") and (not rest or rest.startswith(".") or rest.split()[0].upper() in keywords):
+                        return m.group(0)
+                    return f"{m.group(1)}FUNCTION INTEGER-PART({m.group(2)}{m.group(3)}{m.group(4)})"
+
+                new_a = div.sub(wrap, a)
+                if new_a == a:
+                    continue
+                head = lines[k][:7]
+                if len(new_a.rstrip()) <= 65:
+                    lines[k] = head + new_a.rstrip()
+                else:
+                    parts, cur = [], new_a.rstrip()
+                    while len(cur) > 65:
+                        cut = cur.rfind(" ", 0, 65)
+                        if cut <= 4:
+                            break
+                        parts.append(cur[:cut])
+                        cur = "    " + cur[cut:].lstrip()
+                    parts.append(cur)
+                    lines[k] = "\n".join(head + p if n == 0 else "       " + p for n, p in enumerate(parts))
+                changed = True
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "")
+
+    @staticmethod
     def _fix_missing_program_id_period(code: str) -> str:
         # Add trailing period to PROGRAM-ID paragraph when missing and a division/header follows.
         pat = re.compile(
             r"(?im)^(\s*PROGRAM-ID\.\s+[A-Z0-9\-]+)(\s*)$"
         )
-        lines = (code or "").splitlines()
+        lines = split_source_lines(code or "")
         changed = False
         for idx, line in enumerate(lines):
             m = pat.match(line)
@@ -690,6 +1074,45 @@ class BuildEngine:
         """Stage copybook-like .data members generically (no app-specific names)."""
         pass
 
+
+    @staticmethod
+    def _fix_value_are(code: str) -> str:
+        """Blank the noise word in `VALUE ARE ...` (OS/VS COBOL form).
+
+        IBM accepts `VALUE ARE` as a synonym for `VALUES ARE`; GnuCOBOL rejects it.
+        ARE is an optional noise word, so replacing it with spaces keeps meaning and
+        column positions (fixed format). Comment lines are left alone.
+        """
+        if not re.search(r"(?i)\bARE\b", code or ""):
+            return code
+
+        lines = split_source_lines(code)
+        changed = False
+        prev_value_eol = False
+        value_are_same = re.compile(r"(?i)(\bVALUE\s+)ARE\b")
+        value_at_eol = re.compile(r"(?i)\bVALUE\s*$")
+        are_at_bol = re.compile(r"(?i)^(\s*)ARE\b")
+        for idx, line in enumerate(lines):
+            if len(line) >= 7 and line[6] in "*/":
+                continue
+            if not line.strip():
+                prev_value_eol = False
+                continue
+            area = line[7:] if len(line) > 7 else ""
+            head = line[:7] if len(line) > 7 else line
+            if len(line) <= 7:
+                prev_value_eol = False
+                continue
+            new_area = value_are_same.sub(lambda m: m.group(1) + "   ", area)
+            if prev_value_eol:
+                new_area = are_at_bol.sub(lambda m: m.group(1) + "   ", new_area)
+            if new_area != area:
+                lines[idx] = head + new_area
+                changed = True
+            prev_value_eol = bool(value_at_eol.search(new_area))
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if (code or "").endswith(("\n", "\r")) else "")
     def _fix_indexed_record_key_scope(self, code: str) -> str:
         """Fix RECORD KEY names declared via WORKING-STORAGE COPY but referenced in FILE-CONTROL.
 
@@ -788,7 +1211,7 @@ class BuildEngine:
                 if idx < len(select_keys) and select_keys[idx]:
                     fd_key[fd] = select_keys[idx]
 
-            lines = code.splitlines()
+            lines = split_source_lines(code)
             out = []
             i = 0
             while i < len(lines):
@@ -928,7 +1351,7 @@ class BuildEngine:
             cmd.extend(["-Wl,-install_name," + str((self.build_dir / lib_name).resolve())])
         cmd.extend([str(bridge_c), str(sys_c), "-o", str(out_lib)])
         try:
-            subprocess.run(cmd, check=True, capture_output=True)
+            subprocess.run(cmd, check=True, capture_output=True, timeout=120)
         except Exception:
             # Best effort: keep build going; runtime may still work if a compatible prebuilt lib exists
             pass
@@ -959,7 +1382,7 @@ class BuildEngine:
             out_mod = target_build_dir / f"{binding.symbol or binding.name}{mod_suffix}"
             mod_cmd = [cc, "-shared", "-fPIC", "-O2", str(impl_path)] + [str(p) for p in extra_paths] + ["-o", str(out_mod)]
             try:
-                subprocess.run(mod_cmd, check=True, capture_output=True)
+                subprocess.run(mod_cmd, check=True, capture_output=True, timeout=120)
             except subprocess.CalledProcessError as e:
                 stderr = (e.stderr or b"").decode("utf-8", errors="replace")
                 raise RuntimeError(
@@ -1076,6 +1499,22 @@ class BuildEngine:
             cmd.extend(["-x", "-o", str(out_bin)])
 
         cmd.extend(["-std=ibm", "-A", "-fbracket-depth=1024"])
+        # A10/A11: unreserve IBM-not-reserved words + user-configured words.
+        try:
+            from omf.transform.dialect import COBC_NOT_RESERVED, normalize_not_reserved
+            not_reserved = list(COBC_NOT_RESERVED)
+            not_reserved.extend(normalize_not_reserved(getattr(self.config.compiler, "not_reserved", []) or []))
+            # de-dupe preserve order
+            seen = set()
+            nr = []
+            for w in not_reserved:
+                if w not in seen:
+                    seen.add(w); nr.append(w)
+            if nr:
+                cmd.append("-fnot-reserved=" + ",".join(nr))
+        except Exception:
+            # Keep build going if config has bad value? No - better fail loudly.
+            raise
         cmd.extend(list(self.config.compiler.compile_flags or []))
         for ip in inc_paths:
             if Path(ip).is_dir():
@@ -1090,7 +1529,18 @@ class BuildEngine:
 
         cmd.append(str(src_path))
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        timeout_s = int(getattr(getattr(self.config, "compiler", None), "timeout_seconds", 120) or 120)
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="backslashreplace",
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"cobc timed out after {timeout_s}s for {src_path.name}"
         if res.returncode == 0:
             self._ensure_module_extension_compat(out_bin, is_module=is_module)
             return True, ""

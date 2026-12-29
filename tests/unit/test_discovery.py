@@ -43,3 +43,45 @@ def test_csd_parser_on_synthetic():
     assert tx_dict["SY01"].program_name == "SYNTHC01"
     assert "SYNFILE" in file_dict
     assert file_dict["SYNFILE"].dsname == "SYNTH.DATA.VSAM.KSDS"
+
+
+def test_csd_parser_program_db2entry_db2tran_library(tmp_path):
+    # Evidenced by real app-a CSD files (CRDDEMO2/CRDDEMOD/CRDDEMOM).
+    csd = tmp_path / "R.csd"
+    csd.write_text(
+        "DEFINE PROGRAM(P1) GROUP(G1) LANGUAGE(COBOL) TRANSID(T1)\n"
+        "DEFINE DB2ENTRY(E1) GROUP(G1) PLAN(PLAN1)\n"
+        "DEFINE DB2TRAN(X1) GROUP(G1) ENTRY(E1) TRANSID(T1)\n"
+        "DEFINE LIBRARY(L1) GROUP(G1) DSNAME01(MY.LOADLIB)\n",
+        encoding="utf-8",
+    )
+    r = CsdParser.parse_file_full(str(csd))
+    assert [p.name for p in r.programs] == ["P1"]
+    assert r.programs[0].language == "COBOL"
+    assert r.programs[0].transid == "T1"
+    assert r.db2entries[0].name == "E1"
+    assert r.db2entries[0].plan == "PLAN1"
+    assert r.db2trans[0].name == "X1"
+    assert r.db2trans[0].entry == "E1"
+    assert r.db2trans[0].transid == "T1"
+    assert r.libraries[0].name == "L1"
+    assert r.libraries[0].dsname01 == "MY.LOADLIB"
+
+
+def test_csd_parser_captures_unknown_define_types_generically(tmp_path):
+    # Generic DFHCSDUP syntax: DEFINE <TYPE>(name) GROUP(group) ...
+    # OMF must not drop unknown resource types just because no app sample existed.
+    csd = tmp_path / "GEN.csd"
+    csd.write_text(
+        "DEFINE PROFILE(MYPROF) GROUP(G1)\n"
+        "DEFINE TRANCLASS(MYTC) GROUP(G1)\n"
+        "DEFINE PROGRAM(P1) GROUP(G1) LANGUAGE(COBOL)\n",
+        encoding="utf-8",
+    )
+    r = CsdParser.parse_file_full(str(csd))
+    by_key = {f"{x.resource_type}:{x.name}": x for x in r.resources}
+    assert "PROFILE:MYPROF" in by_key
+    assert by_key["PROFILE:MYPROF"].group == "G1"
+    assert "TRANCLASS:MYTC" in by_key
+    # typed capture still works
+    assert [p.name for p in r.programs] == ["P1"]

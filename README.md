@@ -32,6 +32,11 @@ sudo apt-get update
 sudo apt-get install -y gnucobol libcob4-dev gcc make sqlite3
 ```
 
+Optional (only if your app uses these):
+- **SAS (`.sas` / SAS JCL steps):** install [OpenSAS](https://github.com/kirha-ai/opensas) and make `opensas` available on PATH, or set `[tools] opensas = "/path/to/opensas"` in `omf.toml`.
+- **Easytrieve (`.ezt`):** OMF includes a built-in Easytrieve interpreter (common subset). Unsupported statements return an explicit error (so you can extend support). Optional: set `[tools] easytrieve = "/path/to/runner"` to use an external runner instead.
+- **REXX (`.rexx` / REXX scripts):** install a free REXX interpreter such as [Regina REXX](https://regina-rexx.sourceforge.io/) and set `[tools] rexx = "rexx"` (or `regina`) if needed.
+
 ## Install OMF
 
 ```bash
@@ -76,6 +81,8 @@ omf terminal
 omf scan ./app
 omf build ./app
 omf build ./app --keep-intermediates
+omf scan ./app --folder-scan          # classify/rename by mainframe folder names
+omf build ./app --folder-scan
 omf jobs
 omf run job <JOBNAME>
 omf serve --port 29876
@@ -85,7 +92,11 @@ omf terminal
 Notes:
 - `omf scan` creates `.omf/application-model.json` and `.omf/discovery-report.md`.
 - `omf build` creates build files in `.omf/build/` and reports in `.omf/reports/`.
-- Your original app source files are not modified by build.
+- Your original app source files are not modified by build (except `--folder-scan`, which renames extensionless files by folder mapping when you explicitly enable it).
+- SAS steps: configure `[tools] opensas = "opensas"` (OpenSAS binary). JCL SAS steps (or `.sas` program steps) run via OpenSAS; unsupported SAS features return an explicit error (OpenSAS exit code 2).
+- Easytrieve (`.ezt`) runs with a built-in OMF interpreter (common subset). Unsupported statements fail with an explicit error. Optional: `[tools] easytrieve` can point to an external runner.
+- REXX (`.rexx`/`.rex`) runs via a configured REXX interpreter (e.g. Regina REXX: `[tools] rexx = "rexx"`).
+- External tool timeout is configurable with `[tools] timeout_seconds` (default 120s).
 
 ## Host assembler adapters (regular OS)
 

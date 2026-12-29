@@ -61,8 +61,11 @@ class CobolFileSelect(BaseModel):
 
 
 class CobolProgram(BaseModel):
-    program_id: str
+    program_id: str  # PROGRAM-ID as written in source
     source_file: str
+    # Load-module name used for invocation (EXEC PGM/CALL/LINK/XCTL/CSD PROGRAM): member name.
+    # AIR.programs is keyed by this name.
+    member_name: Optional[str] = None
     is_cics: bool = False
     is_sql: bool = False
     is_dli: bool = False
@@ -156,6 +159,47 @@ class CicsTdQueueResource(BaseModel):
     is_internal_reader: bool = False
 
 
+class CicsProgramResource(BaseModel):
+    name: str
+    group: Optional[str] = None
+    language: Optional[str] = None
+    transid: Optional[str] = None
+    source_file: Optional[str] = None
+
+
+class CicsDb2EntryResource(BaseModel):
+    name: str
+    group: Optional[str] = None
+    plan: Optional[str] = None
+    source_file: Optional[str] = None
+
+
+class CicsDb2TranResource(BaseModel):
+    name: str
+    group: Optional[str] = None
+    entry: Optional[str] = None
+    transid: Optional[str] = None
+    source_file: Optional[str] = None
+
+
+class CicsLibraryResource(BaseModel):
+    name: str
+    group: Optional[str] = None
+    dsname01: Optional[str] = None
+    source_file: Optional[str] = None
+
+
+class CicsGenericResource(BaseModel):
+    """Generic CICS resource captured from CSD/CRB when no specific model is needed.
+
+    This prevents discovery from silently dropping valid DEFINE resource types.
+    """
+    resource_type: str
+    name: str
+    group: Optional[str] = None
+    source_file: Optional[str] = None
+
+
 class BmsField(BaseModel):
     name: Optional[str] = None
     line: int
@@ -170,6 +214,10 @@ class BmsField(BaseModel):
     attr_dark: bool = False
     color: Optional[str] = "DEFAULT"
     occurs: int = 1
+    # BMS picture editing (DFHMDF PICIN/PICOUT). None means normal X(n) field.
+    picin: Optional[str] = None
+    picout: Optional[str] = None
+    justify: Optional[str] = None  # LEFT/RIGHT (BMS JUSTIFY)
     # Offset of I/O data within each symbolic field block. OMF-generated
     # overlays use 3 (L+A then I/O); DSATTS X(2) use 5; CardDemo-style
     # L+F+FILLER(4)+I use 7.
@@ -190,6 +238,10 @@ class BmsMap(BaseModel):
     data_offset: int = 3
     # Default block overhead for pack/extract (see BmsField.block_overhead).
     block_overhead: int = 5
+    # Extended attribute types included in symbolic map (DSATTS), e.g. COLOR/HILIGHT.
+    dsatts: List[str] = Field(default_factory=list)
+    # TIOAPFX for this map (YES/NO). None means not specified.
+    tioapfx: Optional[bool] = None
 
 
 class BmsMapSet(BaseModel):
@@ -199,6 +251,14 @@ class BmsMapSet(BaseModel):
     generated_copybook: Optional[str] = None
     # True when this mapset came from a symbolic copybook, not DFHMSD macros.
     symbolic_only: bool = False
+    # BMS BASE= operand: symbolic maps overlay this storage area (e.g. DFHTIOA).
+    base: Optional[str] = None
+    # TIOAPFX default at mapset level (YES/NO). None means not specified.
+    tioapfx: Optional[bool] = None
+    # STORAGE operand (e.g. AUTO). Used for TIOAPFX defaulting.
+    storage: Optional[str] = None
+    # Diagnostics found while parsing/generating BMS (non-fatal).
+    diagnostics: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class DatasetDefinition(BaseModel):
@@ -271,12 +331,22 @@ class AIRModel(BaseModel):
     source_root: str = "./app"
     source_files: Dict[str, SourceFileInfo] = Field(default_factory=dict)
     programs: Dict[str, CobolProgram] = Field(default_factory=dict)
+    # PROGRAM-ID -> member names when one PROGRAM-ID appears in multiple members.
+    duplicate_program_ids: Dict[str, List[str]] = Field(default_factory=dict)
+    # Member name -> source files when same member exists in multiple folders.
+    # First file in path order is kept in `programs`.
+    duplicate_program_members: Dict[str, List[str]] = Field(default_factory=dict)
     copybooks: Dict[str, Copybook] = Field(default_factory=dict)
     jobs: Dict[str, JclJob] = Field(default_factory=dict)
     procs: Dict[str, JclProc] = Field(default_factory=dict)
     transactions: Dict[str, CicsTransaction] = Field(default_factory=dict)
     cics_files: Dict[str, CicsFileResource] = Field(default_factory=dict)
     cics_tdqueues: Dict[str, CicsTdQueueResource] = Field(default_factory=dict)
+    cics_programs: Dict[str, CicsProgramResource] = Field(default_factory=dict)
+    cics_db2entries: Dict[str, CicsDb2EntryResource] = Field(default_factory=dict)
+    cics_db2trans: Dict[str, CicsDb2TranResource] = Field(default_factory=dict)
+    cics_libraries: Dict[str, CicsLibraryResource] = Field(default_factory=dict)
+    cics_resources: Dict[str, CicsGenericResource] = Field(default_factory=dict)
     mapsets: Dict[str, BmsMapSet] = Field(default_factory=dict)
     datasets: Dict[str, DatasetDefinition] = Field(default_factory=dict)
     db2_tables: Dict[str, Db2Table] = Field(default_factory=dict)

@@ -129,6 +129,8 @@ def materialize_indexed_file(
         [cobc, "-x", "-o", str(bin_path), str(cob_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="backslashreplace",
     )
     if cres.returncode != 0 or not bin_path.is_file():
         raise RuntimeError(
@@ -140,7 +142,7 @@ def materialize_indexed_file(
     env["OUTFILE"] = str(out_path)
     env["DD_INFILE"] = str(seq_path)
     env["DD_OUTFILE"] = str(out_path)
-    rres = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True)
+    rres = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, encoding="utf-8", errors="backslashreplace")
     if rres.returncode != 0:
         raise RuntimeError(
             f"OMFIDXLD load failed rc={rres.returncode}: "

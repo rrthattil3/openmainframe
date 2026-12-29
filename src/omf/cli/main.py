@@ -94,8 +94,9 @@ def init(app_dir):
 @main.command()
 @click.argument("app_dir", default="./app")
 @click.option("--force", is_flag=True, help="Force rescan of application")
+@click.option("--folder-scan", is_flag=True, help="Classify by folder and normalize missing/wrong extensions in-place")
 @click.option("--config", "config_path", default=None, help="Path to omf.toml")
-def scan(app_dir, force, config_path):
+def scan(app_dir, force, folder_scan, config_path):
     """Scan one application directory and write the AIR model.
 
     Pass one application directory. A parent of several applications is refused.
@@ -110,6 +111,8 @@ def scan(app_dir, force, config_path):
     _require_single_application(source_path)
 
     cfg = _load_config(config_path)
+    if folder_scan:
+        cfg.application.folder_scan = True
     cfg.application.source_root = str(source_path) if Path(cfg.application.source_root).name == Path(app_dir).name else cfg.application.source_root
     app_id = ConfigManager.resolve_application_id(cfg, source_root=source_path)
     engine = DiscoveryEngine(source_path, cfg, application_id=app_id)
@@ -153,6 +156,31 @@ def scan(app_dir, force, config_path):
     for t in sorted(air.transactions.values(), key=lambda x: x.trans_id):
         report_lines.append(f"- **{t.trans_id}** -> Program `{t.program_name}`")
 
+    # BMS diagnostics (non-fatal): layout/content issues worth reviewing.
+    bms_diags = []
+    for mset in sorted((getattr(air, "mapsets", {}) or {}).values(), key=lambda x: getattr(x, "name", "")):
+        for d in getattr(mset, "diagnostics", []) or []:
+            item = dict(d)
+            item.setdefault("mapset", getattr(mset, "name", ""))
+            item.setdefault("source_file", getattr(mset, "source_file", ""))
+            bms_diags.append(item)
+    if bms_diags:
+        report_lines.append("")
+        report_lines.append(f"## BMS Diagnostics ({len(bms_diags)})")
+        for d in bms_diags[:200]:
+            loc = d.get("source_file") or ""
+            map_name = d.get("map") or d.get("mapset") or ""
+            field = d.get("field") or ""
+            kind = d.get("kind") or "bms"
+            msg = d.get("message") or ""
+            where = " / ".join([x for x in [map_name, field] if x])
+            prefix = f"- **{kind}**"
+            if where:
+                prefix += f" ({where})"
+            report_lines.append(f"{prefix}: {msg} `{loc}`")
+        if len(bms_diags) > 200:
+            report_lines.append(f"- ... {len(bms_diags) - 200} more")
+
     with open(report_file, "w", encoding="utf-8") as fp:
         fp.write("\n".join(report_lines) + "\n")
 
@@ -167,8 +195,9 @@ def scan(app_dir, force, config_path):
 @click.option("--clean", is_flag=True, help="Clean generated and build artifacts before building (default behavior)")
 @click.option("--no-ai", is_flag=True, help="Disable AI assistance for unresolved mappings")
 @click.option("--keep-intermediates", is_flag=True, help="Keep disposable compiler intermediates after build")
+@click.option("--folder-scan", is_flag=True, help="Classify by folder and normalize missing/wrong extensions in-place")
 @click.option("--config", "config_path", default=None, help="Path to omf.toml")
-def build(app_dir, clean, no_ai, keep_intermediates, config_path):
+def build(app_dir, clean, no_ai, keep_intermediates, folder_scan, config_path):
     """Build one application directory with GnuCOBOL. Does not merge sibling applications."""
     base_dir = _base_dir_for_config(config_path)
     source_path = Path(app_dir)
@@ -180,6 +209,8 @@ def build(app_dir, clean, no_ai, keep_intermediates, config_path):
     _require_single_application(source_path)
 
     cfg = _load_config(config_path)
+    if folder_scan:
+        cfg.application.folder_scan = True
     # Always rescan/refresh inventory and model for deterministic rebuilds (M1)
     click.echo(f"Scanning {app_dir}...")
     app_id = ConfigManager.resolve_application_id(cfg, source_root=source_path)
@@ -222,7 +253,16 @@ def build(app_dir, clean, no_ai, keep_intermediates, config_path):
             f"  SQL compatibility: build reported unsupported SQL ({manifest.get('sql_unsupported_count', 0)}). "
             f"See {cfg.paths.reports}/sql-compatibility.(json|md) or use diagnostic mode per config."
         )
+    unresolved = len(manifest.get("unresolved_constructs", []) or [])
+    not_run = len(manifest.get("not_run_constructs", []) or [])
+    if unresolved:
+        click.echo(f"  Unresolved constructs: {unresolved} (see build-manifest.json)")
+    if not_run:
+        click.echo(f"  Not-run/unsupported:   {not_run} (see build-manifest.json)")
+    if manifest.get("sql_build_blocked"):
+        click.echo("  SQL compatibility: BLOCKED (see .omf/reports/sql-compatibility.md)")
     click.echo(f"  Build manifest: {cfg.paths.build}/build-manifest.json")
+    click.echo(f"  Reports: {cfg.paths.reports}/ (preprocess-report.json, sql-compatibility.*)")
     if manifest.get("mapping_blocked"):
         label = "Mapping blocked" if manifest.get("ai_requested_for_unresolved") else "Unresolved mapping gap"
         click.echo(f"  {label}: {manifest.get('mapping_blocked_reason')}")
@@ -373,7 +413,7 @@ def doctor(config_path):
 
     cobc_bin = shutil.which("cobc")
     if cobc_bin:
-        res = subprocess.run([cobc_bin, "--version"], capture_output=True, text=True)
+        res = subprocess.run([cobc_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="backslashreplace")
         first_line = res.stdout.splitlines()[0] if res.stdout else "GnuCOBOL"
         click.echo(f" [OK] COBOL Compiler: {cobc_bin} ({first_line})")
     else:
@@ -510,7 +550,7 @@ def run_job_cmd(job_name, file, config_path):
     ds_mgr = DatasetManager(db)
 
     click.echo(f"Submitting job '{target_job.job_name}' to JES execution queue...")
-    executor = JesJobExecutor(ds_mgr, air=air, base_dir=base_dir, spool_dir=ConfigManager.resolve_path(base_dir, cfg.paths.spool))
+    executor = JesJobExecutor(ds_mgr, air=air, base_dir=base_dir, spool_dir=ConfigManager.resolve_path(base_dir, cfg.paths.spool), config=cfg)
     res = executor.run_job(target_job)
 
     cc = res["max_return_code"]

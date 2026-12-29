@@ -27,22 +27,42 @@ def test_generated_symbolic_copybook_has_overlay_compatible_io_fields():
     assert "02  F1O  PIC X(5)." in cpy
     # Output uses 3-byte filler overlay for L+A, then O at same I position.
     assert "02  FILLER PICTURE X(3)." in cpy
-    # Extended attrs must not shift I/O overlay and remain available.
+    # No DSATTS declared on this map => no extended-attr C/H bytes (A14).
+    assert "02  F1C    PICTURE X." not in cpy
+    assert "02  F1H    PICTURE X." not in cpy
+
+
+def test_generated_symbolic_copybook_dsatts_adds_ch_without_shifting_io():
+    m = _sample_map()
+    m.dsatts = ["COLOR", "HILIGHT"]
+    m.block_overhead = 5
+    m.data_offset = 3
+    cpy = BmsParser.generate_symbolic_copybook(BmsMapSet(name="SET1", source_file="x.bms", maps=[m]))
+    assert "02  F1I  PIC X(5)." in cpy
+    assert "02  F1O  PIC X(5)." in cpy
+    assert "02  FILLER PICTURE X(3)." in cpy
     assert "02  F1C    PICTURE X." in cpy
     assert "02  F1H    PICTURE X." in cpy
 
 
 def test_symbolic_buffer_round_trip_and_overlay_offsets():
     m = _sample_map()
+    # Explicit no-DSATTS (A14) layout: 3-byte block overhead.
+    m.dsatts = []
+    m.block_overhead = 3
+    m.data_offset = 3
+    for f in m.fields:
+        f.block_overhead = 3
+        f.data_offset = 3
     sb = ScreenBuffer()
     packed = sb.pack_input_buffer(m, {"F2": "XYZ"})
 
-    # 12-byte prefix + 2 fields * (5+n) = 12 + (10) + (11) = 33
-    assert len(packed) == 33
+    # No-DSATTS: 12-byte prefix + 2 fields * (3+n) = 12 + (8) + (9) = 29
+    assert len(packed) == 29
 
-    # F1: offset 12, I at 15 len 5; F2: offset 22, I at 25 len 6
+    # F1: offset 12, I at 15 len 5; F2: offset 20, I at 23 len 6
     assert packed[15:20] == b"AAAAA"
-    assert packed[25:31] == b"XYZ   "
+    assert packed[23:29] == b"XYZ   "
 
     # Overlay means O data would be read from same offsets as I.
     vals = sb._extract_symbolic_values(m, packed)
@@ -50,9 +70,9 @@ def test_symbolic_buffer_round_trip_and_overlay_offsets():
     assert vals["F2"] == "XYZ   "
 
     # Simulate output buffer with same layout and O at same offsets.
-    out_buf = bytearray(b"\x00" * 33)
+    out_buf = bytearray(b"\x00" * 29)
     out_buf[15:20] = b"HELLO"
-    out_buf[25:31] = b"WORLD!"
+    out_buf[23:29] = b"WORLD!"
     vals_out = sb._extract_symbolic_values(m, bytes(out_buf))
     assert vals_out["F1"] == "HELLO"
     assert vals_out["F2"] == "WORLD!"

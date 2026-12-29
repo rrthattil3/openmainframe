@@ -126,17 +126,21 @@ def _compile_smoke(emission: str) -> Tuple[bool, str]:
             src = Path(tmp) / "omfmap.cbl"
             src.write_text(program, encoding="latin-1")
             res = subprocess.run(
-                [cobc, "-fsyntax-check", "-std=ibm", "-free" if emission.lstrip().startswith("*>") else "-std=ibm", str(src)],
+                [cobc, "-fsyntax-only", "-std=ibm", "-free" if emission.lstrip().startswith("*>") else "-std=ibm", str(src)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="backslashreplace",
                 timeout=30,
             )
             # Retry fixed-format if free-form flag combination failed to parse.
             if res.returncode != 0:
                 res = subprocess.run(
-                    [cobc, "-fsyntax-check", "-std=ibm", str(src)],
+                    [cobc, "-fsyntax-only", "-std=ibm", str(src)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="backslashreplace",
                     timeout=30,
                 )
             if res.returncode != 0:

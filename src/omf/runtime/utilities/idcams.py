@@ -86,7 +86,7 @@ class IdcamsUtility(BaseUtility):
 
     def _parse_sysin_commands(self, sysin: str) -> List[str]:
         """Combines hyphenated continuation lines into complete commands."""
-        raw_lines = sysin.splitlines()
+        raw_lines = str(sysin or '').replace('\r\n','\n').replace('\r','\n').split('\n')
         clean_lines = []
         for line in raw_lines:
             stripped = line.strip()

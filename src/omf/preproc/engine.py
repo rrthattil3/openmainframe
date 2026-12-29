@@ -107,7 +107,21 @@ class PreprocessorEngine:
         self.resolver = resolver
         self.dialect = dialect or "auto"
 
-    def preprocess(self, source: str, source_path: str = "") -> PreprocessResult:
+    def preprocess(
+        self,
+        source: str,
+        source_path: str = "",
+        *,
+        fragment: bool = False,
+        program_uses_cics: bool = False,
+    ) -> PreprocessResult:
+        """Translate EXEC CICS/DLI/SQL.
+
+        fragment=True is for copybook fragments: translate statements only, do not
+        inject program-level scaffolding. program_uses_cics=True tells CICS
+        translation that the including program needs scaffolding even if only its
+        copybooks contain EXEC CICS.
+        """
         original_hash = content_hash(source)
         reports: List[Dict[str, Any]] = []
         rule_ids: List[str] = []
@@ -118,8 +132,10 @@ class PreprocessorEngine:
         if unknowns:
             text = self._resolve_unknowns(text, unknowns, source_path, reports, rule_ids, unresolved)
 
-        if "EXEC CICS" in text.upper():
-            text, cics_reports = CicsTranslator.translate_reported(text)
+        if "EXEC CICS" in text.upper() or (program_uses_cics and not fragment):
+            text, cics_reports = CicsTranslator.translate_reported(
+                text, fragment=fragment, program_uses_cics=program_uses_cics
+            )
             rule_ids.append("cics.deterministic.v3")
             for item in cics_reports:
                 item = dict(item)
@@ -129,7 +145,7 @@ class PreprocessorEngine:
                 item.setdefault("construct_kind", "CICS")
                 reports.append(item)
         if "EXEC DLI" in text.upper():
-            text, dli_reports = DliTranslator.translate_reported(text)
+            text, dli_reports = DliTranslator.translate_reported(text, fragment=fragment)
             rule_ids.append("dli.deterministic.v3")
             for item in dli_reports:
                 item = dict(item)

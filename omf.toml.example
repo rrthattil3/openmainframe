@@ -5,11 +5,15 @@ source_discovery = "recursive"
 exclude_directories = [".git", ".omf", "build", "dist", "vendor-cache"]
 source_format = "auto"
 cobol_dialect = "auto"
+# folder_scan = true  # classify by folder and rename extensionless files in-place
 
 [compiler]
 engine = "gnucobol"
 version = "3.2"
 compile_flags = []
+# Words GnuCOBOL reserves that this application uses as normal data names
+# (for example CURSOR). Passed to cobc as -fnot-reserved=<word>.
+not_reserved = []
 
 [database]
 backend = "sqlite"                 # sqlite | postgresql | mysql | odbc
@@ -37,6 +41,16 @@ root = "${OMF_HOME}/toolchains/gixsql"
 preprocessor = "auto"
 runtime_library = "auto"
 driver_library = "auto"
+
+[tools]
+# OpenSAS binary for SAS JCL/program steps (https://github.com/kirha-ai/opensas)
+opensas = "opensas"
+# Optional external Easytrieve runner command/binary
+# easytrieve = ""
+# REXX interpreter (e.g. Regina REXX)
+rexx = "rexx"
+# Timeout (seconds) for external tools (OpenSAS/Easytrieve runner/REXX etc.)
+timeout_seconds = 120
 
 [services.vsam]
 backend = "auto"                   # gnucobol-native | xfd-sql | extfh

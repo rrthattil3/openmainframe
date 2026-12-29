@@ -26,12 +26,14 @@ class JesJobExecutor:
         build_dir: Optional[Path] = None,
         spool_dir: Optional[Path] = None,
         air: Optional[AIRModel] = None,
+        config: Optional[Any] = None,
     ):
         self.dataset_mgr = dataset_mgr
         self.base_dir = (base_dir or Path.cwd()).resolve()
         self.build_dir = (build_dir or self.base_dir / ".omf" / "build").resolve()
         self.spool_dir = (spool_dir or self.base_dir / ".omf" / "spool").resolve()
         self.air = air
+        self.config = config
         self.utility_reg = UtilityRegistry(self.dataset_mgr, base_dir=self.base_dir)
         self._last_ikjeft01_not_run: List[Dict[str, str]] = []
         self._last_pds_member_notes: List[Dict[str, str]] = []
@@ -118,10 +120,47 @@ class JesJobExecutor:
                             stderr = util.last_not_run
                             step_not_run = util.last_not_run
 
+                    # Common SAS/Easytrieve utility program names (evidence-based JCL convention).
+                    elif pgm in ("SAS", "SASXA1") and dd_map.get("SYSIN") and getattr(dd_map.get("SYSIN"), "inline_data", None):
+                        # SYSIN contains SAS source
+                        import tempfile
+                        from pathlib import Path as _P
+                        with tempfile.TemporaryDirectory(prefix="omf_sas_") as td:
+                            src = _P(td) / "SYSIN.sas"
+                            src.write_text(dd_map["SYSIN"].inline_data, encoding="utf-8")
+                            cc, stdout, stderr = self._run_sas_program(str(src), dd_map, step_env)
+                        if cc != 0:
+                            step_not_run = (stderr or "").strip()
+
+                    elif pgm in ("EZTPA00", "EZTPROC", "EZT") and dd_map.get("SYSIN") and getattr(dd_map.get("SYSIN"), "inline_data", None):
+                        import tempfile
+                        from pathlib import Path as _P
+                        with tempfile.TemporaryDirectory(prefix="omf_ezt_") as td:
+                            src = _P(td) / "SYSIN.ezt"
+                            src.write_text(dd_map["SYSIN"].inline_data, encoding="utf-8")
+                            cc, stdout, stderr = self._run_easytrieve_program(str(src), dd_map, step_env)
+                        if cc != 0:
+                            step_not_run = (stderr or "").strip()
+
                     # Compiled COBOL Program
                     else:
                         reason = self._non_cobol_reason(pgm)
-                        if reason:
+                        if reason and reason.startswith("__OMF_SAS__::"):
+                            src = reason.split("::", 1)[1]
+                            cc, stdout, stderr = self._run_sas_program(src, dd_map, step_env)
+                            if cc != 0:
+                                step_not_run = (stderr or "").strip()
+                        elif reason and reason.startswith("__OMF_EZT__::"):
+                            src = reason.split("::", 1)[1]
+                            cc, stdout, stderr = self._run_easytrieve_program(src, dd_map, step_env)
+                            if cc != 0:
+                                step_not_run = (stderr or "").strip()
+                        elif reason and reason.startswith("__OMF_REXX__::"):
+                            src = reason.split("::", 1)[1]
+                            cc, stdout, stderr = self._run_rexx_program(src, dd_map, step_env)
+                            if cc != 0:
+                                step_not_run = (stderr or "").strip()
+                        elif reason:
                             cc, stdout, stderr = 8, "", reason
                             step_not_run = reason
                         else:
@@ -456,6 +495,146 @@ class JesJobExecutor:
 
         return 8, "", "DFSRRC00: No target program identified in PARM"
 
+    def _find_source_by_program(self, pgm: str):
+        if not pgm or self.air is None:
+            return None
+        for info in (self.air.source_files or {}).values():
+            rel = getattr(info, "relative_path", "") or ""
+            if Path(rel).stem.upper() != pgm.upper():
+                continue
+            return info
+        return None
+
+    def _run_sas_program(self, source_path: str, dd_map: Dict[str, JclDdStatement], env: Dict[str, str]) -> Tuple[int, str, str]:
+        import subprocess, tempfile, shutil
+        from pathlib import Path as _P
+        cfg = getattr(self, "config", None)
+        opensas = "opensas"
+        if cfg is not None:
+            opensas = getattr(getattr(cfg, "tools", None), "opensas", "opensas") or "opensas"
+        if not shutil.which(opensas) and not _P(opensas).exists():
+            return 8, "", f"SAS step not run: OpenSAS binary not found ('{opensas}'). Configure [tools].opensas or install opensas."
+        src = _P(source_path)
+        if not src.exists():
+            return 8, "", f"SAS step not run: source file not found: {source_path}"
+        with tempfile.TemporaryDirectory(prefix="omf_sas_") as td:
+            work = _P(td)
+            # Map simple DDs: write SYSIN if present; expose DSN-backed DDs as files in workdir.
+            sysin = dd_map.get("SYSIN")
+            if sysin and getattr(sysin, "inline_data", None):
+                (work / "SYSIN.txt").write_text(sysin.inline_data, encoding="utf-8")
+            # If program source itself contains cards, run it directly; also copy to workdir.
+            prog = work / src.name
+            prog.write_text(src.read_text(encoding="latin-1", errors="ignore"), encoding="utf-8")
+            cmd = [opensas, str(prog)]
+            try:
+                res = subprocess.run(cmd, cwd=str(work), capture_output=True, text=True, encoding="utf-8", errors="backslashreplace", timeout=120)
+            except Exception as e:
+                return 12, "", f"SAS execution error: {e}"
+            stdout = res.stdout or ""
+            stderr = res.stderr or ""
+            if res.returncode == 0:
+                return 0, stdout, stderr
+            if res.returncode == 2:
+                msg = (stderr.strip().splitlines() or ["OpenSAS reported unsupported feature"])[0]
+                return 8, stdout, f"SAS unsupported feature (OpenSAS exit 2): {msg}"
+            msg = (stderr.strip().splitlines() or [stdout.strip().splitlines()[-1] if stdout.strip() else "SAS program failed"])[0]
+            return 8, stdout, f"SAS program error (exit {res.returncode}): {msg}"
+
+    def _run_rexx_program(self, source_path: str, dd_map: Dict[str, JclDdStatement], env: Dict[str, str]) -> Tuple[int, str, str]:
+        import subprocess, shutil
+        from pathlib import Path as _P
+        src = _P(source_path)
+        if not src.exists():
+            return 8, "", f"REXX step not run: source file not found: {source_path}"
+        cfg = getattr(self, "config", None)
+        rexx = "rexx"
+        timeout_s = 120
+        if cfg is not None:
+            rexx = getattr(getattr(cfg, "tools", None), "rexx", "") or "rexx"
+            timeout_s = int(getattr(getattr(cfg, "tools", None), "timeout_seconds", 120) or 120)
+        if not shutil.which(rexx) and not _P(rexx).exists():
+            return 8, "", (
+                f"REXX step not run: interpreter not found ('{rexx}'). "
+                "Install a REXX interpreter (e.g. Regina REXX) or set [tools].rexx."
+            )
+        cmd = [rexx, str(src)]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="backslashreplace", timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return 12, "", f"REXX timed out after {timeout_s}s"
+        except Exception as e:
+            return 12, "", f"REXX execution error: {e}"
+        if res.returncode == 0:
+            return 0, res.stdout or "", res.stderr or ""
+        msg = (res.stderr or res.stdout or "REXX failed").strip().splitlines()
+        return 8, res.stdout or "", f"REXX error (exit {res.returncode}): {msg[0] if msg else 'failed'}"
+
+    def _run_easytrieve_program(self, source_path: str, dd_map: Dict[str, JclDdStatement], env: Dict[str, str]) -> Tuple[int, str, str]:
+        import subprocess, tempfile, shutil
+        from pathlib import Path as _P
+        cfg = getattr(self, "config", None)
+        ezt = ""
+        if cfg is not None:
+            ezt = getattr(getattr(cfg, "tools", None), "easytrieve", "") or ""
+        # Optional external runner override (if explicitly configured).
+        if ezt:
+            if not shutil.which(ezt) and not _P(ezt).exists():
+                return 8, "", f"Easytrieve step not run: configured runner not found ('{ezt}')."
+            src = _P(source_path)
+            cmd = [ezt, str(src)]
+            timeout_s = int(getattr(getattr(getattr(self, 'config', None), 'tools', None), 'timeout_seconds', 120) or 120)
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="backslashreplace", timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                return 12, "", f"Easytrieve timed out after {timeout_s}s"
+            except Exception as e:
+                return 12, "", f"Easytrieve execution error: {e}"
+            out = res.stdout or ""
+            err = res.stderr or ""
+            if res.returncode == 0:
+                return 0, out, err
+            msg = (err.strip().splitlines() or [out.strip().splitlines()[-1] if out.strip() else "Easytrieve failed"])[0]
+            return 8, out, f"Easytrieve error (exit {res.returncode}): {msg}"
+
+        # Built-in Easytrieve interpreter (subset, evidence/common-syntax based).
+        try:
+            from omf.runtime.easytrieve.interpreter import EasytrieveInterpreter, EasytrieveError
+        except Exception as e:
+            return 8, "", f"Easytrieve interpreter unavailable: {e}"
+
+        src = _P(source_path)
+        if not src.exists():
+            return 8, "", f"Easytrieve step not run: source file not found: {source_path}"
+        try:
+            source = src.read_text(encoding="latin-1", errors="ignore")
+        except Exception as e:
+            return 8, "", f"Easytrieve step not run: cannot read source: {e}"
+
+        # Map DD names to local files where possible.
+        dd_files: Dict[str, str] = {}
+        for name, dd in (dd_map or {}).items():
+            try:
+                if getattr(dd, "dataset_name", None):
+                    _, path = self.dataset_mgr.resolve(dd)
+                    if path and _P(path).exists():
+                        dd_files[str(name).upper()] = str(path)
+                        # also map by DSN leaf
+                        leaf = str(dd.dataset_name).split(".")[-1].upper()
+                        dd_files.setdefault(leaf, str(path))
+                if getattr(dd, "path", None) and _P(dd.path).exists():
+                    dd_files[str(name).upper()] = str(dd.path)
+            except Exception:
+                continue
+
+        try:
+            out = EasytrieveInterpreter(source, dd_files=dd_files).run()
+            return 0, out, ""
+        except EasytrieveError as e:
+            return 8, "", f"Easytrieve error: {e}"
+        except Exception as e:
+            return 8, "", f"Easytrieve execution error: {e}"
+
     def _non_cobol_reason(self, pgm: str) -> Optional[str]:
         if not pgm or self.air is None:
             return None
@@ -472,12 +651,31 @@ class JesJobExecutor:
             ftype = (getattr(info, "file_type", "") or "").lower()
             if ext in (".pli", ".pl1") or ftype == "pli":
                 return f"{pgm} is PL/I and was not run"
+            if ext in (".sas",) or ftype == "sas":
+                return f"__OMF_SAS__::{getattr(info, 'file_path', rel)}"
+            if ext in (".ezt", ".ez", ".easy") or ftype == "easytrieve":
+                return f"__OMF_EZT__::{getattr(info, 'file_path', rel)}"
+            if ext in (".rexx", ".rex", ".exec") or ftype == "rexx":
+                return f"__OMF_REXX__::{getattr(info, 'file_path', rel)}"
             if ext in (".asm", ".mac") or ftype == "assembler":
                 is_assembler = True
                 asm_source = rel
                 break
 
         if not is_assembler:
+            # Check for other known source types that are not runnable as COBOL.
+            for info in (self.air.source_files or {}).values():
+                rel = getattr(info, "relative_path", "") or ""
+                if Path(rel).stem.upper() != pgm:
+                    continue
+                ext = Path(rel).suffix.lower()
+                ftype = (getattr(info, "file_type", "") or "").lower()
+                if ext in (".c", ".h") or ftype == "c":
+                    return f"{pgm} is C source and is not a runnable JCL program type"
+                if ext in (".py",) or ftype == "python":
+                    return f"{pgm} is Python source and is not a runnable JCL program type"
+                if ext not in (".cbl", ".cob", ".cpy", ".jcl", ".bms", "") and ftype not in ("cobol", "copybook", "jcl", "bms", "unknown", ""):
+                    return f"{pgm} has unsupported JCL program type '{ftype or ext}' and was not run"
             # Also catch registry-known assembler routines referenced as PGM with no source file match.
             try:
                 from omf.runtime.assembler_registry import resolve_binding
