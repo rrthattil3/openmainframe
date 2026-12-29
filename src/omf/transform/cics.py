@@ -530,25 +530,22 @@ class CicsTranslator:
         TIME, DATESEP, TIMESEP (separators via ARG2). Never drops requested
         output targets — each named host variable gets its own fill call.
         """
-        date_sep = "/"
-        time_sep = ":"
-        ds = cls._extract_paren_arg(stmt, "DATESEP")
-        if ds is not None:
-            tok = ds.strip()
-            if (tok.startswith("'") and tok.endswith("'")) or (tok.startswith('"') and tok.endswith('"')):
-                date_sep = tok[1:-1][:1] or "/"
-            elif not tok:
-                date_sep = "/"
-        # Bare TIMESEP (no paren) means default ':'
-        ts = cls._extract_paren_arg(stmt, "TIMESEP")
-        if ts is not None:
-            tok = ts.strip()
-            if (tok.startswith("'") and tok.endswith("'")) or (tok.startswith('"') and tok.endswith('"')):
-                time_sep = tok[1:-1][:1] or ":"
-            elif not tok:
-                time_sep = ":"
-        elif re.search(r"\bTIMESEP\b", stmt or "", re.IGNORECASE):
-            time_sep = ":"
+        # CICS inserts separators only when DATESEP / TIMESEP is coded:
+        # MMDDYY(x) alone yields "mmddyy"; bare DATESEP means '/', bare
+        # TIMESEP means ':'; DATESEP('c') / TIMESEP('c') use that character.
+        def _sep(keyword: str, default: str) -> str:
+            arg = cls._extract_paren_arg(stmt, keyword)
+            if arg is not None:
+                tok = arg.strip()
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "'\"":
+                    return tok[1:-1][:1] or default
+                return default
+            if re.search(r"\b" + keyword + r"\b", stmt or "", re.IGNORECASE):
+                return default
+            return ""
+
+        date_sep = _sep("DATESEP", "/")
+        time_sep = _sep("TIMESEP", ":")
 
         # (keyword, host_var, sep_for_arg2)
         outputs = []
@@ -589,11 +586,15 @@ class CicsTranslator:
 
         blocks = []
         for kw, target, sep in outputs:
-            sep_lit = sep.replace('"', '""')
+            sep_move = (
+                f'MOVE "{sep.replace(chr(34), chr(34) * 2)}" TO OMF-CICS-ARG2'
+                if sep
+                else "MOVE SPACES TO OMF-CICS-ARG2"
+            )
             blocks.append(
                 f"""           MOVE "FORMATTIME" TO OMF-CICS-CMD
            MOVE "{kw}" TO OMF-CICS-ARG1
-           MOVE "{sep_lit}" TO OMF-CICS-ARG2
+           {sep_move}
            MOVE LENGTH OF {target} TO OMF-CICS-LEN
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
@@ -623,6 +624,29 @@ class CicsTranslator:
         return out
 
     @classmethod
+    def _file_read_buffer(cls, stmt: str):
+        """Record buffer for READ/READNEXT/READPREV, plus setup lines.
+
+        INTO(x) reads into x. SET(ADDRESS OF x) is locate mode: CICS hands back
+        a pointer to its own copy of the record, and x is usually a LINKAGE
+        item with no storage of its own. Emulate it by giving x storage once
+        (ALLOCATE when it is still unaddressed) and reading into that.
+        Without this the record went to a dummy buffer and the program then
+        dereferenced an unaddressed LINKAGE item (SIGSEGV).
+        """
+        raw_into = cls._extract_paren_arg(stmt, "INTO")
+        if raw_into:
+            return raw_into.strip().upper(), ""
+        m_addr = re.match(r"(?i)ADDRESS\s+OF\s+(.+)", (cls._extract_paren_arg(stmt, "SET") or "").strip())
+        if m_addr:
+            target = m_addr.group(1).strip().upper()
+            setup = (f"           IF ADDRESS OF {target} = NULL\n"
+                     f"              ALLOCATE {target}\n"
+                     f"           END-IF\n")
+            return target, setup
+        return "OMF-CICS-DUMMY-BUF", ""
+
+    @classmethod
     def _not_run_diagnostic(cls, stmt: str, verb: str) -> str:
         """Compilable not-run marker. Does not install a handler or emit CONTINUE."""
         resp = cls._extract_paren_arg(stmt, "RESP")
@@ -637,6 +661,66 @@ class CicsTranslator:
         return "\n".join(lines)
 
     @classmethod
+    def _translate_ts_queue(cls, stmt: str, verb: str) -> str:
+        """WRITEQ / READQ / DELETEQ TS. The item number travels in OMF-CICS-ARG2.
+
+        OMF-CICS-FLAGS: 1 = WRITEQ REWRITE, 2 = READQ NEXT (also the default
+        when ITEM is not coded). WRITEQ returns the item number in OMF-CICS-LEN.
+        """
+        raw_q = cls._extract_paren_arg(stmt, "QUEUE") or cls._extract_paren_arg(stmt, "QNAME")
+        raw_item = cls._extract_paren_arg(stmt, "ITEM")
+        raw_len = cls._extract_paren_arg(stmt, "LENGTH")
+        length = " ".join(raw_len.split()).upper() if raw_len else ""
+        # LENGTH(data-name) is updated by READQ; LENGTH OF x and numbers are not.
+        len_field = length if re.fullmatch(r"(?=.*[A-Z])[A-Z0-9-]+(\s*\(.*\))?", length) else ""
+
+        def has(option: str) -> bool:
+            bare = re.sub(r"\([^()]*\)", " ", re.sub(r"\([^()]*\)", " ", stmt))
+            return option in bare.upper().split()
+
+        item = raw_item.strip().upper() if raw_item else "SPACES"
+        buf, setup, flags, tail = "OMF-CICS-DUMMY-BUF", "", 0, ""
+        if verb == "WRITEQ":
+            raw_from = cls._extract_paren_arg(stmt, "FROM")
+            if raw_from:
+                buf = raw_from.strip().upper()
+            length = length or f"LENGTH OF {buf}"
+            if has("REWRITE"):
+                flags = 1
+            else:
+                if raw_item and not item.isdigit():
+                    tail = (f"\n           IF OMF-CICS-RESP = 0"
+                            f"\n              MOVE OMF-CICS-LEN TO {item}"
+                            f"\n           END-IF")
+                item = "SPACES"
+        elif verb == "READQ":
+            buf, setup = cls._file_read_buffer(stmt)
+            located = not cls._extract_paren_arg(stmt, "INTO")
+            if located or not length:
+                length = f"LENGTH OF {buf}"
+            flags = 0 if raw_item and not has("NEXT") else 2
+            if len_field:
+                tail = f"\n           MOVE OMF-CICS-LEN TO {len_field}"
+        else:
+            length = "0"
+
+        return setup + f"""           MOVE "{verb}_TS" TO OMF-CICS-CMD
+           MOVE {cls._arg_value(raw_q) if raw_q else 'SPACES'} TO OMF-CICS-ARG1
+           MOVE {item} TO OMF-CICS-ARG2
+{cls._format_len_move(length)}
+           MOVE {flags} TO OMF-CICS-FLAGS
+           CALL 'OMFCICS' USING
+               BY REFERENCE OMF-CICS-CMD
+               BY REFERENCE OMF-CICS-ARG1
+               BY REFERENCE OMF-CICS-ARG2
+               BY REFERENCE {buf}
+               BY REFERENCE OMF-CICS-DUMMY-KEY
+               BY REFERENCE OMF-CICS-LEN
+               BY REFERENCE OMF-CICS-FLAGS
+               BY REFERENCE OMF-CICS-RESP
+               BY REFERENCE OMF-CICS-RESP2""" + tail
+
+    @classmethod
     def _translate_command(cls, stmt: str) -> str:
         tokens = stmt.split()
         if not tokens:
@@ -647,6 +731,9 @@ class CicsTranslator:
 
         if verb == "HANDLE":
             return cls._not_run_diagnostic(stmt, "HANDLE")
+        # Temporary storage is the CICS default when neither TS nor TD is coded.
+        if verb in ("WRITEQ", "READQ", "DELETEQ") and "TD" not in norm_stmt.split():
+            return cls._translate_ts_queue(stmt, verb)
         if verb == "IGNORE":
             cond = "ANY"
             m = re.search(r"\bCONDITION\s*\(([^)]+)\)", stmt, re.IGNORECASE)
@@ -722,6 +809,13 @@ class CicsTranslator:
             map_name_arg = cls._arg_value(raw_map) if raw_map else '"MAP"'
             mapset_name_arg = cls._arg_value(raw_set) if raw_set else '"MAPSET"'
             maponly = re.search(r"\bMAPONLY\b", norm_stmt) is not None
+            # FLAGS: 1 = DATAONLY, 2 = ERASE, 4 = FRSET. Without ERASE, LOW-VALUE
+            # fields leave the screen as is; FRSET clears the modified tags.
+            send_flags = str(
+                (1 if re.search(r"\bDATAONLY\b", norm_stmt) else 0)
+                | (2 if re.search(r"\bERASE(?:AUP)?\b", norm_stmt) else 0)
+                | (4 if re.search(r"\bFRSET\b", norm_stmt) else 0)
+            )
             if raw_from:
                 buf = raw_from.strip().upper()
             elif maponly or not raw_map:
@@ -734,6 +828,7 @@ class CicsTranslator:
                 buf = f"{raw_map_name.upper()}O"
 
             return f"""           MOVE "SEND_MAP" TO OMF-CICS-CMD
+           MOVE {send_flags} TO OMF-CICS-FLAGS
            MOVE {map_name_arg} TO OMF-CICS-ARG1
            MOVE {mapset_name_arg} TO OMF-CICS-ARG2
            MOVE LENGTH OF {buf} TO OMF-CICS-LEN
@@ -782,16 +877,21 @@ class CicsTranslator:
         # READ DATASET/FILE
         if "READ" in verb and "READNEXT" not in verb and "READPREV" not in verb and ("DATASET" in norm_stmt or "FILE" in norm_stmt):
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
-            raw_into = cls._extract_paren_arg(stmt, "INTO")
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
 
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
-            into_buf = raw_into.strip().upper() if raw_into else "OMF-CICS-DUMMY-BUF"
+            into_buf, buf_setup = cls._file_read_buffer(stmt)
             rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
             # FLAG_READ_UPDATE=1 so runtime can track current record for DELETE/REWRITE.
-            update_flag = "1" if re.search(r"\bUPDATE\b", stmt, flags=re.IGNORECASE) else "0"
+            # FLAG_READ_GTEQ=4: return the first record with key >= RIDFLD.
+            read_flags = 0
+            if re.search(r"\bUPDATE\b", stmt, flags=re.IGNORECASE):
+                read_flags |= 1
+            if re.search(r"\bGTEQ\b", stmt, flags=re.IGNORECASE):
+                read_flags |= 4
+            update_flag = str(read_flags)
 
-            return f"""           MOVE "READ" TO OMF-CICS-CMD
+            return buf_setup + f"""           MOVE "READ" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
            MOVE LENGTH OF {into_buf} TO OMF-CICS-LEN
@@ -887,10 +987,18 @@ class CicsTranslator:
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
             rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
+            # FLAG_BROWSE_EQUAL=8: EQUAL (NOTFND unless a record matches).
+            # GENERIC KEYLENGTH(n) travels in OMF-CICS-LEN; 0 = full key.
+            browse_flags = "8" if re.search(r"(?i)(?<![\w-])EQUAL(?![\w-])", stmt) else "0"
+            raw_klen = cls._extract_paren_arg(stmt, "KEYLENGTH")
+            generic = re.search(r"(?i)(?<![\w-])GENERIC(?![\w-])", stmt)
+            klen_src = raw_klen.strip().upper() if (raw_klen and generic) else "0"
 
             return f"""           MOVE "STARTBR" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
+           MOVE {browse_flags} TO OMF-CICS-FLAGS
+           MOVE {klen_src} TO OMF-CICS-LEN
            CALL 'OMFCICS' USING
                BY REFERENCE OMF-CICS-CMD
                BY REFERENCE OMF-CICS-ARG1
@@ -905,14 +1013,13 @@ class CicsTranslator:
         # READNEXT
         if "READNEXT" in norm_stmt:
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
-            raw_into = cls._extract_paren_arg(stmt, "INTO")
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
 
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
-            into_buf = raw_into.strip().upper() if raw_into else "OMF-CICS-DUMMY-BUF"
+            into_buf, buf_setup = cls._file_read_buffer(stmt)
             rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
 
-            return f"""           MOVE "READNEXT" TO OMF-CICS-CMD
+            return buf_setup + f"""           MOVE "READNEXT" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
            MOVE LENGTH OF {into_buf} TO OMF-CICS-LEN
@@ -930,14 +1037,13 @@ class CicsTranslator:
         # READPREV
         if "READPREV" in norm_stmt:
             raw_dsn = cls._extract_paren_arg(stmt, "DATASET") or cls._extract_paren_arg(stmt, "FILE")
-            raw_into = cls._extract_paren_arg(stmt, "INTO")
             raw_rid = cls._extract_paren_arg(stmt, "RIDFLD")
 
             dsn_arg = cls._arg_value(raw_dsn) if raw_dsn else 'SPACES'
-            into_buf = raw_into.strip().upper() if raw_into else "OMF-CICS-DUMMY-BUF"
+            into_buf, buf_setup = cls._file_read_buffer(stmt)
             rid = raw_rid.strip().upper() if raw_rid else "OMF-CICS-DUMMY-KEY"
 
-            return f"""           MOVE "READPREV" TO OMF-CICS-CMD
+            return buf_setup + f"""           MOVE "READPREV" TO OMF-CICS-CMD
            MOVE {dsn_arg} TO OMF-CICS-ARG1
            MOVE SPACES TO OMF-CICS-ARG2
            MOVE LENGTH OF {into_buf} TO OMF-CICS-LEN

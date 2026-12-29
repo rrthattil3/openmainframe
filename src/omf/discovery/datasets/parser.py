@@ -111,3 +111,80 @@ class DatasetCatalogParser:
 
         return datasets
 
+
+    # ---------------- IDCAMS DEFINE CLUSTER control cards ----------------
+
+    _IDCAMS_DEFINE_RE = re.compile(r"\bDEFINE\s+(?:CLUSTER|CL)\b", re.IGNORECASE)
+
+    @classmethod
+    def parse_idcams_define_file(cls, file_path: str) -> Dict[str, DatasetDefinition]:
+        """Parse IDCAMS ``DEFINE CLUSTER`` statements in a control-card member or JCL."""
+        try:
+            with open(file_path, "r", encoding="latin-1") as fp:
+                raw = fp.read()
+        except Exception:
+            return {}
+        return cls.parse_idcams_define_text(raw)
+
+    @classmethod
+    def parse_idcams_define_text(cls, raw: str) -> Dict[str, DatasetDefinition]:
+        """Extract KSDS/ESDS/RRDS definitions from IDCAMS ``DEFINE CLUSTER`` text.
+
+        Uses only evidenced parameters: NAME, INDEXED/NONINDEXED/NUMBERED,
+        KEYS(length offset) and RECORDSIZE(average maximum). Parameters may sit on
+        the CLUSTER or the DATA component. Columns 73-80 and JCL statements are ignored.
+        """
+        if not raw or not re.search(r"\bDEFINE\b", raw, re.IGNORECASE):
+            return {}
+        cards: List[str] = []
+        for line in raw.splitlines():
+            if line.startswith("//") or line.startswith("/*"):
+                cards.append(" ; ")  # a JCL statement ends any IDCAMS command
+                continue
+            body = line[:72]
+            if body.lstrip().startswith(("/*", "*")):
+                continue
+            cards.append(body.rstrip())
+        text = " ".join(cards)
+        # Continuation hyphens / pluses join the command; drop them.
+        text = re.sub(r"\s[-+](?=\s|$)", " ", text)
+
+        datasets: Dict[str, DatasetDefinition] = {}
+        starts = [m.start() for m in cls._IDCAMS_DEFINE_RE.finditer(text)]
+        for idx, start in enumerate(starts):
+            end = starts[idx + 1] if idx + 1 < len(starts) else len(text)
+            stmt = text[start:end]
+            stop = re.search(
+                r"\b(DELETE|REPRO|LISTCAT|PRINT|VERIFY|ALTER|BLDINDEX|IF|SET)\b|;",
+                stmt[6:],
+                re.IGNORECASE,
+            )
+            if stop:
+                stmt = stmt[: 6 + stop.start()]
+            name_m = re.search(r"\bNAME\s*\(\s*([A-Z0-9#@$.&]+)\s*\)", stmt, re.IGNORECASE)
+            if not name_m:
+                continue
+            dsn = name_m.group(1).upper().rstrip(".")
+            if re.search(r"\bNONINDEXED\b", stmt, re.IGNORECASE):
+                org = "ESDS"
+            elif re.search(r"\bNUMBERED\b", stmt, re.IGNORECASE):
+                org = "RRDS"
+            else:
+                org = "KSDS"
+            keys_m = re.search(r"\bKEYS\s*\(\s*(\d+)[\s,]+(\d+)\s*\)", stmt, re.IGNORECASE)
+            rec_m = re.search(r"\b(?:RECORDSIZE|RECSZ)\s*\(\s*(\d+)[\s,]+(\d+)\s*\)", stmt, re.IGNORECASE)
+            avg = int(rec_m.group(1)) if rec_m else None
+            mx = int(rec_m.group(2)) if rec_m else None
+            key_len = int(keys_m.group(1)) if keys_m else 0
+            key_off = int(keys_m.group(2)) if keys_m else 0
+            if org == "KSDS" and not keys_m:
+                key_len, key_off = 64, 0  # IDCAMS default KEYS(64 0)
+            datasets[dsn] = DatasetDefinition(
+                dsn=dsn,
+                organization=org,
+                record_format="F" if (avg is None or avg == mx) else "V",
+                lrecl=mx or 80,
+                primary_key_offset=key_off if org == "KSDS" else 0,
+                primary_key_length=key_len if org == "KSDS" else 0,
+            )
+        return datasets

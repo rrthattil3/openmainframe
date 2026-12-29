@@ -6,6 +6,21 @@ from omf.model.air import BmsField, BmsMap
 # DFHBMSCA attribute bytes used by COBOL MOVE … TO fieldA before SEND MAP.
 _ATTR_UNPROT = {0x01, 0x40, 0x41, 0x48, 0x50}  # FSE, UNP, UNIMD, UNINT, UNN
 _ATTR_PROT = {0x60, 0x69, 0x6C, 0x70}  # PRO, PRF, PFD, PRN
+_ATTR_DARK = {0x0C, 0x4C, 0x6C}  # DAR, NOD, PFD (intensity bits 11 = non-display)
+
+# Many shops define attribute bytes as the 3270 attribute *characters*
+# (e.g. ATTR-ASK-ALP-DRK VALUE '@', ATTR-PRO-ALP-NOR VALUE '-'): on the
+# mainframe those characters are the EBCDIC attribute codes. Under ASCII
+# GnuCOBOL they arrive as ASCII characters, so they are mapped back to EBCDIC
+# before the protect/intensity bits are read.
+_GRAPHIC_ATTR_CHARS = " ADEHI<(&JMNQR*)-/UVYZ%_014589@'"
+_OMF_DFHBMSCA_VALUES = {
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0C, 0x10, 0x28,
+    0x40, 0x41, 0x42, 0x48, 0x4C, 0x50, 0x60, 0x69, 0x6C, 0x70, 0xF0, 0xF8,
+}
+# Bytes only the character convention produces (space excluded: a map
+# MOVEd SPACES says nothing about which convention a program uses).
+_GRAPHIC_ONLY = {ord(c) for c in _GRAPHIC_ATTR_CHARS if c != " "} - _OMF_DFHBMSCA_VALUES
 
 
 class ScreenBuffer:
@@ -14,6 +29,10 @@ class ScreenBuffer:
     def __init__(self, rows: int = 24, cols: int = 80):
         self.rows = rows
         self.cols = cols
+        # What the terminal holds per named field of the map on screen
+        # (protected, dark, MDT, text): DATAONLY sends and RECEIVE MAP use it.
+        self.field_state: Dict[str, Dict[str, Any]] = {}
+        self._state_map: Optional[str] = None
         self.clear()
 
     def clear(self) -> None:
@@ -41,9 +60,22 @@ class ScreenBuffer:
         self,
         bms_map: BmsMap,
         raw_data: bytes = b"",
+        dataonly: bool = False,
+        erase: bool = True,
+        frset: bool = False,
     ) -> None:
-        """Populates the 24x80 grid from a BMS map definition and runtime data buffer."""
+        """Populates the 24x80 grid from a BMS map definition and runtime data buffer.
+
+        As BMS does for a field whose symbolic data/attribute is LOW-VALUES:
+        DATAONLY keeps what the screen shows; a full SEND MAP writes the map's
+        ATTRB and INITIAL text, and without ERASE a field with no INITIAL keeps
+        its text. FRSET turns every modified data tag off.
+        """
         self.clear()
+        map_key = (getattr(bms_map, "name", "") or "").upper()
+        same_screen = self._state_map == map_key and (dataonly or not erase)
+        prev = self.field_state if same_screen else {}
+        new_state: Dict[str, Dict[str, Any]] = {}
 
         # Attempt to parse symbolic map data (input or output layout) for named fields
         values_by_name = self._extract_symbolic_values(bms_map, raw_data)
@@ -60,6 +92,7 @@ class ScreenBuffer:
             )
 
         runtime_attrs = self._extract_symbolic_attrs(bms_map, raw_data)
+        graphic_attrs = any(a in _GRAPHIC_ONLY for a in runtime_attrs.values())
 
         for field in bms_map.fields:
             # 1-based to 0-based (support both AIR model and legacy attribute names)
@@ -101,14 +134,28 @@ class ScreenBuffer:
                 attr_skip = bool(getattr(field, "attr_skip", False))
                 is_prot = attr_prot or attr_skip
             # COBOL may MOVE DFHBMFSE/UNP into fieldA before SEND MAP — honor that.
-            if field.name and field.name in runtime_attrs:
-                runtime_prot = self._attr_byte_protected(runtime_attrs[field.name])
+            is_dark = bool(getattr(field, "attr_dark", False))
+            mdt = bool(getattr(field, "attr_fset", False))
+            runtime_attr = runtime_attrs.get(field.name, 0) if field.name else 0
+            if runtime_attr:
+                runtime_prot, runtime_dark = self._decode_attr(runtime_attr, graphic_attrs)
                 if runtime_prot is not None:
                     is_prot = runtime_prot
+                if runtime_dark is not None:
+                    is_dark = runtime_dark
+                mdt = self._attr_mdt(runtime_attr, graphic_attrs)
+            elif dataonly and field.name and field.name in prev:
+                is_prot = prev[field.name]["prot"]
+                is_dark = prev[field.name]["dark"]
+                mdt = prev[field.name]["mdt"] and not frset
+            elif frset:
+                mdt = False
 
             val = ""
             if field.name and field.name in values_by_name:
                 val = values_by_name[field.name]
+            elif field.name and field.name in prev and (dataonly or initial_value is None):
+                val = prev[field.name]["value"]
             elif initial_value is not None:
                 val = str(initial_value)
             else:
@@ -125,7 +172,12 @@ class ScreenBuffer:
                     flen = max(0, self.cols - value_col)
                     val = val[:flen]
 
-            self.set_text(r, value_col, val, color=color, is_protected=bool(is_prot))
+            if field.name:
+                new_state[field.name] = {"prot": bool(is_prot), "dark": bool(is_dark), "mdt": mdt, "value": val}
+
+            # Non-display (dark) fields keep their data but show nothing.
+            shown = " " * len(val) if is_dark else val
+            self.set_text(r, value_col, shown, color=color, is_protected=bool(is_prot))
 
             if field.name and not bool(is_prot):
                 self.editable_fields.append(
@@ -137,6 +189,8 @@ class ScreenBuffer:
                         "value": val.strip(),
                     }
                 )
+        self.field_state = new_state
+        self._state_map = map_key
 
     def _named_fields(self, bms_map: BmsMap) -> List[BmsField]:
         return [f for f in bms_map.fields if getattr(f, "name", None)]
@@ -174,13 +228,33 @@ class ScreenBuffer:
                 n = int(candidate)
             except (TypeError, ValueError):
                 continue
-            if n in (5, 7):
+            if n in (3, 5, 7):
                 return n
         # Derive from data_offset when overhead was not set explicitly.
         data_off = self._field_data_offset(bms_map, field)
         if data_off == 7:
             return 7
         return 5
+
+    @classmethod
+    def _decode_attr(cls, attr: int, graphic: bool) -> Tuple[Optional[bool], Optional[bool]]:
+        """(protected, dark) for a symbolic-map attribute byte; None = keep BMS default."""
+        a = int(attr) & 0xFF
+        if a == 0:
+            return None, None  # LOW-VALUES: attribute not changed
+        if graphic and chr(a) in _GRAPHIC_ATTR_CHARS:
+            e = chr(a).encode("cp037")[0]
+            return bool(e & 0x20), (e & 0x0C) == 0x0C
+        dark = True if a in _ATTR_DARK else None
+        return cls._attr_byte_protected(a), dark
+
+    @staticmethod
+    def _attr_mdt(attr: int, graphic: bool) -> bool:
+        """Modified-data tag (bit 0x01 of the 3270 attribute) of a sent attribute byte."""
+        a = int(attr) & 0xFF
+        if graphic and chr(a) in _GRAPHIC_ATTR_CHARS:
+            return bool(chr(a).encode("cp037")[0] & 0x01)
+        return bool(a & 0x01)
 
     @staticmethod
     def _attr_byte_protected(attr: int) -> Optional[bool]:
@@ -227,11 +301,18 @@ class ScreenBuffer:
 
         # Symbolic layout: 12-byte prefix + [overhead+n] per named field.
         # Data sits at data_offset within each block.
+        # As in CICS SEND MAP, a field whose data starts with LOW-VALUES (X'00')
+        # sends no data, so the physical map's INITIAL text stays on screen
+        # (e.g. named labels like 'BUSINESS ID: ' after MOVE LOW-VALUES TO map).
         temp_overlay: Dict[str, str] = {}
+        saw_block = False
         for f, offset, data_off, flen, _oh, _block in self._iter_symbolic_blocks(bms_map, raw_data):
+            saw_block = True
             data = raw_data[offset + data_off : offset + data_off + flen]
+            if data[:1] == b"\x00":
+                continue
             temp_overlay[f.name] = data.decode("latin-1", errors="replace").replace("\x00", " ")
-        if temp_overlay:
+        if saw_block:
             return temp_overlay
 
         # Fallback: sequential named-field data slices (legacy/simplified buffers)
@@ -260,6 +341,11 @@ class ScreenBuffer:
             for i in range(min(12, len(out))):
                 out[i] = 0x20
 
+        # The terminal state of this map is known: answer like a 3270 does.
+        on_screen = self.field_state if (
+            template and self._state_map == (getattr(bms_map, "name", "") or "").upper()
+        ) else None
+
         offset = 12
         for f in named:
             flen = self._field_length(f)
@@ -268,6 +354,22 @@ class ScreenBuffer:
             data_off = self._field_data_offset(bms_map, f)
             if offset + block > len(out):
                 break
+
+            if on_screen is not None and f.name not in user_inputs:
+                # Untyped field: returned only when its MDT is on (FSET or a
+                # modified-tag attribute); else L=0 and LOW-VALUES. The F/A
+                # byte is a flag byte on input (X'00'), never the sent attribute.
+                st = on_screen.get(f.name)
+                text = (st or {}).get("value", "")
+                if st and st.get("mdt") and text.rstrip():
+                    val_bytes = text.encode("latin-1", errors="replace").ljust(flen, b" ")[:flen]
+                    self._pack_empty_field_block(out, offset, data_off, flen, overhead)
+                    out[offset:offset + 2] = len(text.rstrip()).to_bytes(2, "big", signed=False)
+                    out[offset + data_off : offset + data_off + flen] = val_bytes
+                else:
+                    self._pack_empty_field_block(out, offset, data_off, flen, overhead)
+                offset += block
+                continue
 
             initial_value = getattr(f, "initial_text", None)
             if initial_value is None:
@@ -280,15 +382,28 @@ class ScreenBuffer:
                 val = default_val
                 modified = False
 
+            erased = False
+            if modified and on_screen is not None and f.name in on_screen:
+                # The typed text now sits on the terminal, so a later DATAONLY
+                # send that leaves this field at LOW-VALUES keeps showing it.
+                st = on_screen[f.name]
+                erased = not val.rstrip() and bool(st.get("value", "").strip())
+                st["value"] = val.ljust(flen)[:flen]
+                st["mdt"] = bool(val.rstrip())
+
             if modified and not val.rstrip():
                 # Empty typed value ≡ unmodified empty field: L=0, data low-values
                 # (spaces would bypass CUSTNOI = LOW-VALUES and DEEDIT to all zeros).
                 self._pack_empty_field_block(out, offset, data_off, flen, overhead)
+                if erased:
+                    out[offset + 2] = 0x80  # DFHBMEOF: operator erased the field
             elif modified:
                 val_bytes = val.encode("latin-1", errors="replace").ljust(flen, b" ")[:flen]
                 # Length of entered data (trim trailing spaces) in big-endian COMP PIC S9(4)
                 entered_len = len(val.rstrip())
                 out[offset:offset + 2] = entered_len.to_bytes(2, byteorder="big", signed=False)
+                if on_screen is not None:
+                    out[offset + 2] = 0x00  # input flag byte, not the sent attribute
                 out[offset + data_off : offset + data_off + flen] = val_bytes
             elif not template:
                 val_bytes = val.encode("latin-1", errors="replace").ljust(flen, b" ")[:flen]

@@ -22,6 +22,11 @@ from omf.preproc.gnucobol import select_mechanism
 from omf.transform.format import FormatNormalizer
 from omf.transform.sql import SqlTranslator
 
+# OS/VS COBOL "VALUE ARE" noise-word handling (see BuildEngine._fix_value_are).
+_VALUE_ARE_SAME_LINE = re.compile(r"(?i)(\bVALUE\s+)ARE\b")
+_VALUE_AT_EOL = re.compile(r"(?i)\bVALUE\s*$")
+_ARE_AT_BOL = re.compile(r"(?i)^(\s*)ARE\b")
+
 
 class BuildEngine:
     """Orchestrates source normalization, translation, copybook staging, and GnuCOBOL compilation."""
@@ -535,8 +540,12 @@ class BuildEngine:
         - Add missing period after PROGRAM-ID. <name> when a division follows.
         - Relocate RECORD KEY names that are only defined by a WORKING-STORAGE COPY
           into the FD record layout (compiler-scoping fix; no key-length guessing).
+        - Accept the OS/VS COBOL ``VALUE ARE`` form (GnuCOBOL only takes ``VALUES ARE``).
+        - Truncate divisions in all-integer COMPUTEs the way IBM COBOL does.
         """
         fixed = self._strip_leading_control_cards(code)
+        fixed = self._fix_value_are(fixed)
+        fixed = self._fix_integer_division(fixed)
         fixed = self._fix_missing_program_id_period(fixed)
         fixed = self._fix_indexed_record_key_scope(fixed)
         return fixed
@@ -655,6 +664,168 @@ class BuildEngine:
                 continue
             break
         return "\n".join(lines) + ("\n" if (code or "").endswith("\n") else "") if changed else code
+
+    @staticmethod
+    def _fix_value_are(code: str) -> str:
+        """Blank the noise word in ``VALUE ARE lit ...`` (OS/VS COBOL form).
+
+        IBM accepts ``VALUE ARE`` as a synonym for ``VALUES ARE``; GnuCOBOL rejects
+        it with "unexpected ARE". ``ARE`` is an optional noise word, so replacing it
+        with spaces keeps the meaning and every column position (fixed format).
+        Comment lines (indicator ``*`` or ``/``) are left alone.
+        """
+        if not re.search(r"(?i)\bARE\b", code or ""):
+            return code
+
+        def is_comment(line: str) -> bool:
+            return len(line) >= 7 and line[6] in "*/"
+
+        lines = code.splitlines()
+        changed = False
+        prev_value_eol = False
+        for idx, line in enumerate(lines):
+            if is_comment(line) or not line.strip():
+                continue
+            area = line[7:] if len(line) > 7 else ""
+            head = line[:7]
+            blank = lambda m: m.group(1) + "   "  # noqa: E731
+            new_area = _VALUE_ARE_SAME_LINE.sub(blank, area)
+            if prev_value_eol:
+                new_area = _ARE_AT_BOL.sub(blank, new_area)
+            if new_area != area:
+                lines[idx] = head + new_area
+                changed = True
+            prev_value_eol = bool(_VALUE_AT_EOL.search(new_area))
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if code.endswith("\n") else "")
+
+    @staticmethod
+    def _fix_integer_division(code: str) -> str:
+        """Give all-integer COMPUTE divisions IBM COBOL's truncating semantics.
+
+        IBM sizes an intermediate quotient by the decimal places in the
+        statement, so when every field and literal is an integer the quotient
+        is truncated: ``COMPUTE R = (N / 11) * 11`` with N = 147 gives 143 (the
+        usual modulus-11 idiom). GnuCOBOL keeps the fraction and gives 146.
+        Each simple ``A / B`` that starts a term is wrapped in
+        ``FUNCTION INTEGER-PART(...)`` -- only when every identifier in the
+        statement is declared with an integer PIC in this source, and the
+        statement has no functions, exponents, decimal literals or quotes.
+        """
+        if "/" not in (code or "") or not re.search(r"(?i)\bCOMPUTE\b", code):
+            return code
+        lines = code.splitlines()
+
+        def is_comment(line: str) -> bool:
+            return len(line) >= 7 and line[6] in "*/"
+
+        def area(line: str) -> str:
+            return line[7:72] if len(line) > 7 else ""
+
+        proc_at = next(
+            (i for i, l in enumerate(lines)
+             if not is_comment(l) and re.search(r"(?i)\bPROCEDURE\s+DIVISION\b", area(l))),
+            None,
+        )
+        if proc_at is None:
+            return code
+
+        # name -> True when every declaration of it is an integer numeric item
+        integer: Dict[str, bool] = {}
+        decl = re.compile(r"^\s*(\d{1,2})\s+([A-Z0-9][A-Z0-9-]*)\b(.*)$", re.I)
+        pic_re = re.compile(r"\bPIC(?:TURE)?\s+(?:IS\s+)?(\S+)", re.I)
+        data = [area(l) for l in lines[:proc_at] if not is_comment(l)]
+        for i, text in enumerate(data):
+            m = decl.match(text)
+            if not m or m.group(2).upper() == "FILLER":
+                continue
+            body = m.group(3)
+            j = i + 1
+            while "." not in body.rstrip()[-1:] and j < len(data) and not decl.match(data[j]):
+                body += " " + data[j]
+                j += 1
+            pic = pic_re.search(body)
+            ok = False
+            if pic and not re.search(r"(?i)\bCOMP(?:UTATIONAL)?-[12]\b", body):
+                ok = bool(re.fullmatch(r"S?(?:9(?:\(\d+\))?)+", pic.group(1).rstrip(".").upper()))
+            name = m.group(2).upper()
+            integer[name] = integer.get(name, True) and ok
+
+        stop_words = {
+            "MOVE", "IF", "ELSE", "END-IF", "PERFORM", "COMPUTE", "ADD", "SUBTRACT",
+            "MULTIPLY", "DIVIDE", "GO", "DISPLAY", "EXEC", "CALL", "SET", "INITIALIZE",
+            "EVALUATE", "WHEN", "END-EVALUATE", "END-COMPUTE", "STRING", "UNSTRING",
+            "READ", "WRITE", "REWRITE", "DELETE", "OPEN", "CLOSE", "CONTINUE", "EXIT",
+            "STOP", "GOBACK", "ACCEPT", "INSPECT", "SEARCH", "NEXT", "NOT", "ON",
+        }
+        keywords = {"COMPUTE", "ROUNDED", "ON", "SIZE", "ERROR", "NOT", "END-COMPUTE", "EQUAL"}
+        operand = r"(?:[A-Z][A-Z0-9-]*[A-Z0-9]|[A-Z]|\d+)"
+        div = re.compile(r"(=\s*|\(\s*|\s[+-]\s+)(" + operand + r")(\s*/\s*)(" + operand + r")(?!\s*[(*])", re.I)
+
+        changed = False
+        i = proc_at + 1
+        while i < len(lines):
+            if is_comment(lines[i]) or not re.search(r"(?i)\bCOMPUTE\b", area(lines[i])):
+                i += 1
+                continue
+            start = i
+            text = area(lines[i])
+            text = text[re.search(r"(?i)\bCOMPUTE\b", text).start():]
+            end = i
+            while not text.rstrip().endswith(".") and end + 1 < len(lines):
+                nxt = area(lines[end + 1])
+                if is_comment(lines[end + 1]):
+                    end += 1
+                    continue
+                first = (nxt.split() or [""])[0].upper()
+                if first in stop_words:
+                    break
+                text += " " + nxt
+                end += 1
+            i = end + 1
+            if "/" not in text or "'" in text or '"' in text or "**" in text:
+                continue
+            if re.search(r"(?i)\bFUNCTION\b", text) or re.search(r"\d[.,]\d", text):
+                continue
+            idents = [w.upper() for w in re.findall(r"(?i)\b[A-Z][A-Z0-9-]*\b", text)]
+            if any(w not in keywords and not integer.get(w, False) for w in idents):
+                continue
+            if re.search(r"(?i)[A-Z0-9]\(", text):  # subscripts / reference modification
+                continue
+            for k in range(start, end + 1):
+                if is_comment(lines[k]):
+                    continue
+                a = area(lines[k])
+                def wrap(m: "re.Match[str]") -> str:
+                    rest = m.string[m.end():].strip()
+                    # "R = A / B" alone already truncates into the integer receiver.
+                    if m.group(1).startswith("=") and (not rest or rest.startswith(".")
+                                                       or rest.split()[0].upper() in keywords):
+                        return m.group(0)
+                    return f"{m.group(1)}FUNCTION INTEGER-PART({m.group(2)}{m.group(3)}{m.group(4)})"
+
+                new = div.sub(wrap, a)
+                if new == a:
+                    continue
+                head = lines[k][:7]
+                if len(new.rstrip()) <= 65:
+                    lines[k] = head + new.rstrip()
+                else:
+                    # Wrap in area B at a blank; COBOL statements continue freely.
+                    parts, cur = [], new.rstrip()
+                    while len(cur) > 65:
+                        cut = cur.rfind(" ", 0, 65)
+                        if cut <= 4:
+                            break
+                        parts.append(cur[:cut])
+                        cur = "    " + cur[cut:].lstrip()
+                    parts.append(cur)
+                    lines[k] = "\n".join(head + p if n == 0 else "       " + p for n, p in enumerate(parts))
+                changed = True
+        if not changed:
+            return code
+        return "\n".join(lines) + ("\n" if code.endswith("\n") else "")
 
     @staticmethod
     def _fix_missing_program_id_period(code: str) -> str:

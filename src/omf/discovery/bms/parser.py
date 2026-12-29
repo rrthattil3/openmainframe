@@ -23,11 +23,49 @@ class BmsParser:
         logical_statements: List[Tuple[str, str]] = []  # (label, statement_body)
         current_label = ""
         current_body = ""
+        # Set when the previous line was continued by a non-blank column 72
+        # (assembler fixed format): the next line resumes at column 16.
+        fixed_cont = False
 
         for line in raw_lines:
             line_str = line.rstrip("\r\n")
             if not line_str or line_str.startswith("*"):
+                fixed_cont = False
                 continue
+
+            # Assembler fixed format: columns 1-71 are the statement, a
+            # non-blank column 72 continues it, 73-80 are sequence numbers.
+            if len(line_str) >= 72 and re.fullmatch(r"[0-9 ]*", line_str[72:80]):
+                in_quote = (current_body.count("'") % 2 == 1) if fixed_cont else False
+                if fixed_cont and current_body:
+                    piece = line_str[15:71]
+                    current_body += piece if in_quote else piece.lstrip()
+                    if line_str[71] == " ":
+                        current_body = current_body.rstrip()
+                    fixed_cont = line_str[71] != " "
+                    continue
+                if line_str[71] != " ":
+                    m = re.match(r"^([A-Z0-9#@\$]+)?\s+(DFHMSD|DFHMDI|DFHMDF)\b(.*)", line_str[:71], re.IGNORECASE)
+                    if m:
+                        if current_body:
+                            logical_statements.append((current_label, current_body))
+                        current_label = (m.group(1) or "").strip().upper()
+                        params = m.group(3)
+                        # Keep trailing blanks only when a quoted literal runs on.
+                        if params.count("'") % 2 == 0:
+                            params = params.rstrip()
+                        current_body = f"{m.group(2).upper()} {params.lstrip()}"
+                        fixed_cont = True
+                        continue
+                line_str = line_str[:71]
+            elif fixed_cont and current_body and len(line_str) > 15:
+                # Short final continuation line (no sequence columns).
+                in_quote = current_body.count("'") % 2 == 1
+                piece = line_str[15:]
+                current_body += piece.rstrip() if in_quote else piece.strip()
+                fixed_cont = False
+                continue
+            fixed_cont = False
 
             # Strip continuation characters at column 72 or end of line
             is_cont = False
@@ -58,6 +96,10 @@ class BmsParser:
         mapset_name = os.path.splitext(os.path.basename(file_path))[0].upper()
         maps: List[BmsMap] = []
         current_map: Optional[BmsMap] = None
+        # Symbolic-map attribute bytes exist only with DSATTS= or EXTATT=YES
+        # (MAPATTS / EXTATT=MAPONLY affect the physical map only).
+        mapset_dsatts = False
+        map_dsatts: Dict[str, bool] = {}
 
         for label, body in logical_statements:
             macro_m = re.match(r"^(DFHMSD|DFHMDI|DFHMDF)\b(.*)", body, re.IGNORECASE)
@@ -70,6 +112,8 @@ class BmsParser:
             if macro == "DFHMSD":
                 if label and label != mapset_name:
                     mapset_name = label
+                if cls._declares_symbolic_attrs(params):
+                    mapset_dsatts = True
 
             elif macro == "DFHMDI":
                 map_name = (label or f"MAP{len(maps)+1}").upper()
@@ -80,6 +124,7 @@ class BmsParser:
                     lines = int(size_m.group(1))
                     cols = int(size_m.group(2))
                 current_map = BmsMap(name=map_name, lines=lines, columns=cols)
+                map_dsatts[map_name] = cls._declares_symbolic_attrs(params)
                 maps.append(current_map)
 
             elif macro == "DFHMDF" and current_map is not None:
@@ -92,8 +137,12 @@ class BmsParser:
                 len_m = re.search(r"\bLENGTH\s*=\s*([0-9]+)", params, re.IGNORECASE)
                 flen = int(len_m.group(1)) if len_m else 1
 
-                init_m = re.search(r"\bINITIAL\s*=\s*[\x27\x22]([^\x27\x22]*)[\x27\x22]", params, re.IGNORECASE)
-                init_text = init_m.group(1) if init_m else None
+                # Assembler literal: '' inside the quotes stands for one quote.
+                init_m = re.search(r"\bINITIAL\s*=\s*(?:'((?:[^']|'')*)'|\"([^\"]*)\")", params, re.IGNORECASE)
+                if init_m:
+                    init_text = init_m.group(1).replace("''", "'") if init_m.group(1) is not None else init_m.group(2)
+                else:
+                    init_text = None
 
                 color_m = re.search(r"\bCOLOR\s*=\s*([A-Z]+)", params, re.IGNORECASE)
                 color = color_m.group(1).upper() if color_m else "DEFAULT"
@@ -135,7 +184,25 @@ class BmsParser:
                     )
                 )
 
+        # Standard IBM symbolic layout without DSATTS: L(2) + F/A(1) + data.
+        for bms_map in maps:
+            if mapset_dsatts or map_dsatts.get(bms_map.name):
+                continue
+            bms_map.data_offset = 3
+            bms_map.block_overhead = 3
+            for fld in bms_map.fields:
+                fld.data_offset = 3
+                fld.block_overhead = 3
+
         return BmsMapSet(name=mapset_name, source_file=str(file_path), maps=maps)
+
+    @staticmethod
+    def _declares_symbolic_attrs(params: str) -> bool:
+        """True when DFHMSD/DFHMDI params add attribute bytes to the symbolic map."""
+        return bool(
+            re.search(r"\bDSATTS\s*=", params or "", re.IGNORECASE)
+            or re.search(r"\bEXTATT\s*=\s*YES\b", params or "", re.IGNORECASE)
+        )
 
     @classmethod
     def looks_like_symbolic_map(cls, text: str) -> bool:
@@ -320,6 +387,16 @@ class BmsParser:
             data_offset, block_overhead = 5, 5
         else:
             data_offset, block_overhead = 3, 5
+            # Standard IBM DSECT without DSATTS: mapO is FILLER X(3) + O only, no
+            # trailing C/H attribute bytes, so each block is L(2)+F/A(1)+data.
+            if output_region and re.search(
+                r"FILLER\s+PIC(?:TURE)?\s+X\s*\(\s*3\s*\)", output_region, re.IGNORECASE
+            ) and not re.search(
+                r"^\s*\d{2}\s+[A-Z0-9#@$+\-]+\s*[CH]\s+PIC(?:TURE)?\s+X\b",
+                output_region,
+                re.IGNORECASE | re.MULTILINE,
+            ):
+                block_overhead = 3
         return input_fields, data_offset, block_overhead
 
     @classmethod
@@ -337,6 +414,22 @@ class BmsParser:
             lines.append(f"           02  FILLER PIC X(12).")
 
             named_fields = [f for f in bms_map.fields if f.name]
+            if int(getattr(bms_map, "block_overhead", 5) or 5) == 3:
+                # Standard IBM layout (no DSATTS): L, A, I / FILLER(3), O.
+                for f in named_fields:
+                    fn = f.name
+                    occ = cls._occurs_clause(getattr(f, "occurs", 1))
+                    lines.append(f"           02  {fn}L    COMP  PIC  S9(4){occ}.")
+                    lines.append(f"           02  {fn}A    PICTURE X{occ}.")
+                    lines.append(f"           02  {fn}I  PIC X({f.length}){occ}.")
+                lines.append(f"       01  {mname}O REDEFINES {mname}I.")
+                lines.append(f"           02  FILLER PIC X(12).")
+                for f in named_fields:
+                    fn = f.name
+                    occ = cls._occurs_clause(getattr(f, "occurs", 1))
+                    lines.append(f"           02  FILLER PICTURE X(3){occ}.")
+                    lines.append(f"           02  {fn}O  PIC X({f.length}){occ}.")
+                continue
             for f in named_fields:
                 fn = f.name
                 flen = f.length

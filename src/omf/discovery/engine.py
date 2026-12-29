@@ -286,6 +286,14 @@ class DiscoveryEngine:
                 datasets = DatasetCatalogParser.parse_listcat(str(p))
                 for k, v in datasets.items():
                     air.datasets[k] = v
+        # IDCAMS DEFINE CLUSTER cards (control-card members / JCL SYSIN) supply
+        # KEYS and RECORDSIZE when no LISTCAT entry exists for the cluster.
+        for p in all_files:
+            if p.suffix.lower() not in (".ctl", ".jcl", ".prc"):
+                continue
+            for k, v in DatasetCatalogParser.parse_idcams_define_file(str(p)).items():
+                if k not in air.datasets:
+                    air.datasets[k] = v
 
         # 8. Inventory Copybooks
         for p in all_files:
