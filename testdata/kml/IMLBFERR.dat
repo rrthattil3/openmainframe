@@ -1,0 +1,6 @@
+BK12345670880000123456        AL1BK12345670APPI1215268800001234560101AJJ                                               ERROR ON AWD-POLICY-NUMBER               
+AA12345678880000123457        AL1AA12345678CORR1215268800001234570101AJJ                                               ERROR ON AWD-POLICY-NUMBER               
+BB12345678990000555001        AL1BB12345678CASH1216269900005550010102DMR                                               POLICY INVALID OR MEMBER INSERTED        
+LT76543211            88000041                                            AL1LT76543211ABCD121626880000410201MSB       ERROR ON AWD-DOC-TYPE                    
+SM31415920            89000042                                            AL1SM31415920UWPO121726890000420201MSB       ERROR ON AWD-POLICY-NUMBER               
+DN24680243            89000043                                            AL1DN24680243EFTG023126890000430202BBC       ERROR ON AWD-DATE                        
